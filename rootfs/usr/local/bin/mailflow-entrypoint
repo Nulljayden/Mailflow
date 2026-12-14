@@ -1,0 +1,50 @@
+#!/bin/bash
+# Container start: prepare /data, render the config, then run everything under supervisord.
+set -euo pipefail
+log() { echo "mailflow-init: $*"; }
+die() { echo "mailflow-init: ERROR: $*" >&2; exit 1; }
+DATA=/data
+
+# ---------- data layout ----------
+mkdir -p $DATA/mail $DATA/dkim $DATA/certs $DATA/generated $DATA/secrets $DATA/redis $DATA/tmp $DATA/config
+chown vmail:vmail $DATA $DATA/mail $DATA/generated $DATA/tmp $DATA/certs $DATA/config && chmod 750 $DATA/config
+chown redis:redis $DATA/redis
+chown root:vmail $DATA/secrets && chmod 750 $DATA/secrets
+chown _rspamd:vmail $DATA/dkim && chmod 750 $DATA/dkim
+for f in mailboxes aliases senders; do [ -f $DATA/generated/postfix-$f ] || install -o vmail -g vmail -m 644 /dev/null $DATA/generated/postfix-$f; done
+[ -f $DATA/generated/dovecot-users ] || install -o vmail -g vmail -m 644 /dev/null $DATA/generated/dovecot-users
+
+
+# ---------- secrets ----------
+[ -s $DATA/secrets/master.pw ] || openssl rand -hex 24 > $DATA/secrets/master.pw
+[ -s $DATA/secrets/session.key ] || openssl rand -hex 32 > $DATA/secrets/session.key
+# One-time code for the setup wizard (also lets an admin get back in if SSO breaks).
+if [ ! -s $DATA/secrets/setup.token ]; then
+  code=$(set +o pipefail; tr -dc 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' < /dev/urandom | head -c 12)
+  echo "${code:0:4}-${code:4:4}-${code:8:4}" > $DATA/secrets/setup.token
+fi
+chown root:vmail $DATA/secrets/* && chmod 640 $DATA/secrets/*
+# The web app's master login only works from inside the container.
+echo "mailflow-master:$(doveadm pw -s SHA512-CRYPT -p "$(cat $DATA/secrets/master.pw)")::::::allow_nets=127.0.0.1/32" > /etc/dovecot/master-users
+chown root:dovecot /etc/dovecot/master-users && chmod 640 /etc/dovecot/master-users
+
+rm -f $DATA/config/.reconfigure
+/usr/local/bin/mailflow-configure || die "could not configure the mail services (see above)"
+
+# Same precedence as the app: container env first, then the wizard's saved settings.
+# (Evaluated in a subshell: saved settings must not leak into the services' environment, where they'd look "locked".)
+NEEDS_SETUP=$(eval "$(/usr/local/bin/node /opt/mailflow/server/envfile.js)"
+  if [ -z "${MAIL_DOMAIN:-}" ] || [ -z "${OIDC_ISSUER:-}" ] || [ -z "${OIDC_CLIENT_ID:-}" ]; then echo 1; fi)
+if [ -n "$NEEDS_SETUP" ]; then
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+  cat <<BANNER
+mailflow-init: ================================================================
+mailflow-init:  Mailflow is not set up yet. Open the setup wizard in a browser:
+mailflow-init:    http://<this-server's-IP>:${HTTP_PORT:-80}/     (or https://...:${HTTPS_PORT:-443}/)
+mailflow-init:  Setup code:  $(cat $DATA/secrets/setup.token)
+mailflow-init:  (container IP: ${ip:-?} - use the host's IP and the host port you mapped)
+mailflow-init: ================================================================
+BANNER
+fi
+log "starting services"
+exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf

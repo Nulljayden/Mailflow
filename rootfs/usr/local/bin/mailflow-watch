@@ -1,0 +1,45 @@
+#!/bin/bash
+# Runs as root next to the services:
+#  - reloads Postfix when the web app rewrites the address tables
+#  - reloads Postfix + Dovecot when a new TLS certificate is installed
+#  - applies settings saved by the setup wizard (re-renders config, restarts services)
+sum() { cat "$@" 2>/dev/null | md5sum; }
+maps=(/data/generated/postfix-mailboxes /data/generated/postfix-aliases /data/generated/postfix-senders)
+certs=(/data/certs/fullchain.pem /data/certs/privkey.pem)
+flag=/data/config/.reconfigure
+result=/data/config/.reconfigure-result
+last_maps=""; last_certs=$(sum "${certs[@]}")
+while true; do
+  if [ -f "$flag" ]; then
+    rm -f "$flag"
+    echo "mailflow-watch: applying new settings from the setup wizard"
+    if out=$(/usr/local/bin/mailflow-configure 2>&1); then
+      echo "$out"
+      echo "ok $(date -u +%FT%TZ)" > "$result"
+      chown vmail:vmail "$result"
+      last_certs=$(sum "${certs[@]}")
+      # postfix reload re-reads main.cf and master.cf (new ports included) without a restart race
+      postfix reload >/dev/null 2>&1 || echo "mailflow-watch: WARNING: postfix did not reload"
+      supervisorctl restart rspamd dovecot cloudflared mailflow >/dev/null 2>&1 || echo "mailflow-watch: WARNING: some services did not restart"
+      echo "mailflow-watch: services restarted with the new settings"
+    else
+      echo "$out"
+      { echo "error"; echo "$out" | tail -n 15; } > "$result"
+      chown vmail:vmail "$result"
+      echo "mailflow-watch: ERROR: new settings could not be applied; still running the previous configuration"
+    fi
+  fi
+  m=$(sum "${maps[@]}")
+  if [ "$m" != "$last_maps" ]; then
+    postfix status >/dev/null 2>&1 && postfix reload >/dev/null 2>&1 && echo "mailflow-watch: postfix reloaded (address tables changed)"
+    last_maps=$m
+  fi
+  c=$(sum "${certs[@]}")
+  if [ "$c" != "$last_certs" ]; then
+    sleep 2
+    postfix reload >/dev/null 2>&1; doveadm reload >/dev/null 2>&1
+    echo "mailflow-watch: new TLS certificate loaded into postfix + dovecot"
+    last_certs=$(sum "${certs[@]}")
+  fi
+  sleep 3
+done

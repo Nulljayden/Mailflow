@@ -1,0 +1,11 @@
+#!/bin/bash
+# Built-in Cloudflare Tunnel: runs cloudflared when a tunnel token is configured, otherwise idles.
+eval "$(/usr/local/bin/node /opt/mailflow/server/envfile.js)"
+if [ -z "${CLOUDFLARE_TUNNEL_TOKEN:-}" ] || [ "${WEB_MODE:-}" != "tunnel" ]; then exec sleep infinity; fi
+if ! command -v cloudflared >/dev/null; then echo "mailflow-tunnel: cloudflared is not installed in this image"; exec sleep infinity; fi
+echo "mailflow-tunnel: starting Cloudflare Tunnel"
+export TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN"
+unset CLOUDFLARE_TUNNEL_TOKEN CLOUDFLARE_API_TOKEN OIDC_CLIENT_SECRET RELAY_PASSWORD LDAP_BIND_PASSWORD
+cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 run
+echo "mailflow-tunnel: cloudflared stopped (exit $?) - retrying in 30 seconds. Check the tunnel token if this repeats."
+sleep 30
