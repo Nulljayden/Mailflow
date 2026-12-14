@@ -40,12 +40,13 @@ async function queue() {
 
 router.get('/overview', wrap(async (req, res) => {
   const [smtp, smtps, submission, imaps, imap, rspamd, redis, q] = await Promise.all([
-    portOpen(25), portOpen(465), portOpen(587), portOpen(993), portOpen(143), portOpen(11334), portOpen(6379), queue(),
+    portOpen(config.ports.smtp), portOpen(config.ports.submissions), portOpen(config.ports.submission), portOpen(config.ports.imaps), portOpen(config.ports.imap), portOpen(11334), portOpen(6379), queue(),
   ]);
   res.json({
     hostname: config.hostname, domains: config.domains, webUrl: config.webUrl,
     problems: validateConfig(),
-    services: { 'SMTP (25)': smtp, 'SMTPS (465)': smtps, 'Submission (587)': submission, 'IMAPS (993)': imaps, 'IMAP internal (143)': imap, Rspamd: rspamd, Redis: redis },
+    services: { [`SMTP (${config.ports.smtp})`]: smtp, [`SMTPS (${config.ports.submissions})`]: smtps, [`Submission (${config.ports.submission})`]: submission, [`IMAPS (${config.ports.imaps})`]: imaps, [`IMAP internal (${config.ports.imap})`]: imap, Rspamd: rspamd, Redis: redis },
+    web: { mode: config.webMode, tunnel: config.webMode === 'tunnel' ? { builtIn: config.tunnel.builtIn, tunnelId: config.tunnel.tunnelId || null } : null },
     queue: Array.isArray(q) ? { count: q.length, deferred: q.filter((m) => m.queue === 'deferred').length } : q,
     users: db.prepare('SELECT COUNT(*) n, SUM(enabled) active FROM users').get(),
     ddns: { provider: config.ddns.provider, ...ddnsState() },
@@ -132,6 +133,7 @@ router.post('/test-email', wrap(async (req, res) => {
     text: `This is a test message from your Mailflow server (${config.hostname}).\n\nIf it landed in spam, open the Deliverability tab in the admin panel for hints.\n`,
     html: `<p>This is a test message from your Mailflow server (<b>${config.hostname}</b>).</p><p>If it landed in spam, open the Deliverability tab in the admin panel for hints.</p>`,
   });
+  kvSet('setupTestSent', now());
   res.json({ ok: true, messageId: info.messageId });
 }));
 

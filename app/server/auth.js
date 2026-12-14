@@ -110,6 +110,16 @@ export async function logout(req, res) {
   res.json({ redirect: '/' });
 }
 
+/** The signed-in user for this request, or null (no response is sent). */
+export function sessionUser(req) {
+  const sid = req.cookies?.[SESSION_COOKIE];
+  const row = sid && db.prepare('SELECT user_id, expires_at FROM sessions WHERE id = ?').get(sid);
+  const user = row && row.expires_at > now() && getUser(row.user_id);
+  return user && user.enabled ? user : null;
+}
+
+export function resetOidcClient() { oidcClient = null; }
+
 /** Express middleware: attaches req.user or answers 401. */
 export function requireUser(req, res, next) {
   const sid = req.cookies[SESSION_COOKIE];

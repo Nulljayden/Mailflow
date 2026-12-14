@@ -77,6 +77,17 @@ export function spfValue() {
   return parts.join(' ');
 }
 
+export function webHostname() {
+  try { return new URL(config.webUrl).hostname.toLowerCase(); } catch { return ''; }
+}
+
+/** Hostnames that must be routed through the Cloudflare Tunnel (web UI + web-based helpers). */
+export function tunnelHostnames() {
+  const names = [webHostname()];
+  for (const d of config.domains) names.push(`mta-sts.${d}`, `autoconfig.${d}`, `autodiscover.${d}`);
+  return [...new Set(names.filter(Boolean))];
+}
+
 export function expectedRecords(domain) {
   const ip = ddnsState().ip;
   const h = config.hostname;
@@ -92,19 +103,31 @@ export function expectedRecords(domain) {
   add({ type: 'TXT', name: `${config.dkimSelector}._domainkey.${domain}`, value: dk ? `v=DKIM1; k=rsa; p=${dk}` : '<key not generated yet - restart the container>', purpose: 'DKIM: public key that proves mail was signed by this server', required: true, match: 'v=DKIM1' });
   add({ type: 'TXT', name: `_dmarc.${domain}`, value: `v=DMARC1; p=${config.dmarcPolicy}; adkim=s; aspf=r; pct=100; rua=mailto:${config.dmarcRua || `dmarc-reports@${domain}`}`, purpose: 'DMARC: tells receivers to trust only SPF/DKIM-aligned mail', required: true, match: 'v=DMARC1' });
   add({ type: 'TXT', name: `_mta-sts.${domain}`, value: `v=STSv1; id=${mtaStsId()}`, purpose: 'MTA-STS: other servers must use TLS to reach you', match: 'v=STSv1' });
-  add({ type: 'CNAME', name: `mta-sts.${domain}`, value: h, purpose: 'Hosts the MTA-STS policy file' });
+  // mta-sts / autoconfig / autodiscover are web pages: with a Cloudflare Tunnel they go through the tunnel.
+  const webHost = webHostname();
+  const viaTunnel = config.webMode === 'tunnel';
+  const tunnelTarget = config.tunnel.tunnelId ? `${config.tunnel.tunnelId}.cfargotunnel.com` : '<your-tunnel-id>.cfargotunnel.com';
+  const webRec = (name, purpose) => (viaTunnel
+    ? { type: 'CNAME', name, value: tunnelTarget, proxied: true, tunnel: true, purpose: `${purpose} (through your Cloudflare Tunnel)` }
+    : { type: 'CNAME', name, value: h, purpose });
+  if (webHost && webHost !== h && (webHost === domain || webHost.endsWith(`.${domain}`))) {
+    if (viaTunnel) add({ ...webRec(webHost, 'Webmail address'), required: true });
+    else if (config.webMode === 'proxy') add({ type: 'CNAME', name: webHost, value: h, purpose: 'Webmail address (point it at your reverse proxy if that runs elsewhere)' });
+  }
+  add({ type: 'TXT', name: `_mta-sts.${domain}`, value: `v=STSv1; id=${mtaStsId()}`, purpose: 'MTA-STS: other servers must use TLS to reach you', match: 'v=STSv1' });
+  add(webRec(`mta-sts.${domain}`, 'Hosts the MTA-STS policy file'));
   add({ type: 'TXT', name: `_smtp._tls.${domain}`, value: `v=TLSRPTv1; rua=mailto:tls-reports@${domain}`, purpose: 'TLS reporting', match: 'v=TLSRPTv1' });
-  add({ type: 'CNAME', name: `autoconfig.${domain}`, value: h, purpose: 'Auto-setup for Thunderbird and other mail apps' });
-  add({ type: 'CNAME', name: `autodiscover.${domain}`, value: h, purpose: 'Auto-setup for Outlook' });
-  add({ type: 'SRV', name: `_imaps._tcp.${domain}`, value: `0 1 993 ${h}`, purpose: 'Mail app discovery (IMAP)' });
-  add({ type: 'SRV', name: `_submissions._tcp.${domain}`, value: `0 1 465 ${h}`, purpose: 'Mail app discovery (sending)' });
+  add(webRec(`autoconfig.${domain}`, 'Auto-setup for Thunderbird and other mail apps'));
+  add(webRec(`autodiscover.${domain}`, 'Auto-setup for Outlook'));
+  add({ type: 'SRV', name: `_imaps._tcp.${domain}`, value: `0 1 ${config.publicPorts.imaps} ${h}`, purpose: 'Mail app discovery (IMAP)' });
+  add({ type: 'SRV', name: `_submissions._tcp.${domain}`, value: `0 1 ${config.publicPorts.submissions} ${h}`, purpose: 'Mail app discovery (sending)' });
   return recs.map((r) => ({ ...r, name: r.name === h && h === domain ? domain : r.name }));
 }
 
 // ---------- live checks ----------
 const norm = (s) => String(s || '').toLowerCase().replace(/\.$/, '').replace(/\s+/g, ' ').trim();
 
-async function lookup(type, name) {
+export async function lookup(type, name) {
   try {
     switch (type) {
       case 'A': return await resolver.resolve4(name);
@@ -132,6 +155,7 @@ export async function checkRecords(domain) {
     else if (r.type === 'TXT' && r.match === 'v=DKIM1') ok = found.some((f) => f.replace(/\s/g, '').includes(String(r.value.split('p=')[1] || '').replace(/\s/g, '')));
     else if (r.type === 'TXT' && r.match === 'v=spf1') ok = found.some((f) => /^v=spf1/i.test(f) && (/\bmx\b|a:|ip4:/.test(f)) && (!config.relay.spfInclude || config.relay.spfInclude.split(/[,\s]+/).every((i) => f.includes(i))));
     else if (r.type === 'TXT' && r.match) ok = found.some((f) => f.startsWith(r.match.split(';')[0]));
+    else if (r.type === 'CNAME' && r.tunnel) ok = found.length > 0; // proxied names answer with Cloudflare's IPs
     else if (r.type === 'CNAME') ok = found.some((f) => norm(f) === norm(r.value) || (f.startsWith('A:') && f.slice(2).split(',').some((ip) => hostIps.includes(ip))));
     else if (r.type === 'SRV') ok = found.some((f) => norm(f) === norm(r.value));
     else ok = found.some((f) => norm(f) === norm(r.value));
@@ -169,10 +193,10 @@ export function testPort25Outbound() {
 }
 
 // ---------- Cloudflare ----------
-const CF = 'https://api.cloudflare.com/client/v4';
-async function cf(method, path, body) {
+const CF = process.env.CLOUDFLARE_API_URL || 'https://api.cloudflare.com/client/v4';
+export async function cf(method, path, body, token = config.cloudflare.token) {
   const r = await fetch(`${CF}${path}`, {
-    method, headers: { Authorization: `Bearer ${config.cloudflare.token}`, 'Content-Type': 'application/json' },
+    method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(15000),
   });
   const j = await r.json().catch(() => ({}));
@@ -194,7 +218,8 @@ async function zoneFor(name) {
 export async function cfUpsert(name, type, content, extra = {}) {
   const zone = await zoneFor(name);
   const existing = await cf('GET', `/zones/${zone}/dns_records?type=${type}&name=${encodeURIComponent(name)}`);
-  let body = { type, name, ttl: extra.ttl || (type === 'A' || type === 'AAAA' ? 300 : 3600), proxied: false };
+  const proxied = !!extra.proxied;
+  let body = { type, name, ttl: proxied ? 1 : extra.ttl || (type === 'A' || type === 'AAAA' ? 300 : 3600), proxied };
   if (type === 'MX') body = { ...body, content, priority: extra.priority ?? 10 };
   else if (type === 'SRV') {
     const [priority, weight, port, target] = content.split(' ');
@@ -207,7 +232,7 @@ export async function cfUpsert(name, type, content, extra = {}) {
   const target = match[0];
   if (target) {
     const same = type === 'SRV' ? norm(`${target.data.priority} ${target.data.weight} ${target.data.port} ${target.data.target}`) === norm(content)
-      : norm(String(target.content).replace(/^"|"$/g, '')) === norm(content) && !target.proxied;
+      : norm(String(target.content).replace(/^"|"$/g, '')) === norm(content) && !!target.proxied === proxied;
     if (same) return 'unchanged';
     await cf('PUT', `/zones/${zone}/dns_records/${target.id}`, body);
     return 'updated';
@@ -224,12 +249,37 @@ export async function cfApplyAll() {
   const results = [];
   for (const d of config.domains) {
     for (const r of expectedRecords(d)) {
-      if (r.value.startsWith('<')) { results.push({ ...r, result: 'skipped (value not known yet)' }); continue; }
-      try { results.push({ ...r, result: await cfUpsert(r.name, r.type, r.value, { priority: r.priority, match: r.match }) }); }
+      if (r.value.startsWith('<') || r.value.includes('<your')) { results.push({ ...r, result: 'skipped (value not known yet)' }); continue; }
+      try { results.push({ ...r, result: await cfUpsert(r.name, r.type, r.value, { priority: r.priority, match: r.match, proxied: r.proxied }) }); }
       catch (e) { results.push({ ...r, result: `error: ${e.message}` }); }
     }
   }
   return results;
+}
+
+/**
+ * Adds our hostnames to a remotely-managed Cloudflare Tunnel (keeps every other route the tunnel already has).
+ * Needs an API token with "Account - Cloudflare Tunnel - Edit" on top of the DNS permission.
+ */
+export async function cfConfigureTunnel({ accountId = config.tunnel.accountId, tunnelId = config.tunnel.tunnelId, service = config.tunnel.serviceUrl, hostnames = tunnelHostnames(), token } = {}) {
+  if (!accountId || !tunnelId) throw new Error('The tunnel token is missing or not valid');
+  const path = `/accounts/${accountId}/cfd_tunnel/${tunnelId}/configurations`;
+  const current = await cf('GET', path, undefined, token).catch((e) => {
+    if (/not found|10000|authentication/i.test(e.message)) throw new Error(`${e.message} - the API token needs the "Cloudflare Tunnel: Edit" permission`);
+    throw e;
+  });
+  const cfg = current?.config || {};
+  const ours = new Set(hostnames.map((h) => h.toLowerCase()));
+  const existing = (cfg.ingress || []).filter((r) => r.hostname && !ours.has(String(r.hostname).toLowerCase()));
+  const catchAll = (cfg.ingress || []).find((r) => !r.hostname) || { service: 'http_status:404' };
+  const ingress = [...existing, ...hostnames.map((hostname) => ({ hostname, service, originRequest: {} })), catchAll];
+  await cf('PUT', path, { config: { ...cfg, ingress } }, token);
+  const dns = [];
+  for (const h of hostnames) {
+    try { dns.push({ name: h, result: await cfUpsert(h, 'CNAME', `${tunnelId}.cfargotunnel.com`, { proxied: true }) }); }
+    catch (e) { dns.push({ name: h, result: `error: ${e.message}` }); }
+  }
+  return { routes: hostnames.map((h) => ({ hostname: h, service })), kept: existing.length, dns };
 }
 
 export async function cfSetAcmeTxt(name, value, remove = false) {

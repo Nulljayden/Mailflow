@@ -8,6 +8,7 @@ import Composer from './components/Composer.jsx';
 import Settings from './components/Settings.jsx';
 import Contacts from './components/Contacts.jsx';
 import Admin from './components/Admin.jsx';
+import SetupWizard from './components/SetupWizard.jsx';
 
 // ---------- hash routing: #/mail/INBOX?q=...&open=INBOX&uid=12 ----------
 export function parseRoute() {
@@ -58,6 +59,7 @@ function Login({ error }) {
         <p className="muted" style={{ marginTop: 0 }}>Sign in with your organisation account.</p>
         {error && <p style={{ color: 'var(--danger)' }}>{error}</p>}
         <a className="btn primary" style={{ height: 44, padding: '0 28px', textDecoration: 'none' }} href={`/auth/login?next=${encodeURIComponent('/' + window.location.hash)}`}>Sign in with SSO</a>
+        <p style={{ margin: '22px 0 0' }}><a className="small muted" href="#/setup">Server setup</a></p>
       </div>
     </div>
   );
@@ -70,6 +72,16 @@ const SHORTCUTS = [
 ];
 
 export default function App() {
+  const [setup, setSetup] = useState(null);
+  useEffect(() => { api.get('/api/setup/status').then(setSetup, () => setSetup({ needsSetup: false })); }, []);
+  const [hashView, setHashView] = useState(() => parseRoute().view);
+  useEffect(() => { const h = () => setHashView(parseRoute().view); window.addEventListener('hashchange', h); return () => window.removeEventListener('hashchange', h); }, []);
+  if (!setup) return <div className="login"><Spinner /></div>;
+  if (setup.needsSetup) return <SetupWizard />;
+  return <MailApp setupFinished={setup.finished} setupView={hashView === 'setup'} />;
+}
+
+function MailApp({ setupFinished, setupView }) {
   const [me, setMe] = useState(null);
   const [authState, setAuthState] = useState('loading');
   const [boxes, setBoxes] = useState(null);
@@ -101,6 +113,12 @@ export default function App() {
 
   useEffect(() => { loadMe(); }, [loadMe]);
   useEffect(() => { if (authState === 'in') refreshBoxes(); }, [authState, refreshBoxes]);
+  useEffect(() => {
+    if (authState === 'in' && me?.user.isAdmin && !setupFinished && !sessionStorage.getItem('mf.checklistShown') && route.view === 'mail' && !route.q && !route.open) {
+      sessionStorage.setItem('mf.checklistShown', '1');
+      navigate({ view: 'admin', tab: 'setup' }, { replace: true });
+    }
+  }, [authState, me, setupFinished]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const h = () => setAuthState('out');
     window.addEventListener('mailflow:unauthorized', h);
@@ -201,6 +219,10 @@ export default function App() {
   }), [me, settings, boxes, refreshBoxes, toast, openCompose, navigate, route, saveSettings, prompt, confirm, loadMe]);
 
   if (authState === 'loading') return <div className="login"><Spinner /></div>;
+  // Server settings wizard: admins, or anyone holding the setup code (recovery if SSO is broken).
+  if (setupView && (authState === 'out' || me?.user.isAdmin)) {
+    return <SetupWizard reconfigure onExit={() => { window.location.hash = authState === 'in' ? '#/admin/setup' : '#/'; }} />;
+  }
   if (authState === 'out') return <Login />;
   if (authState === 'error' || !me) return <Login error="The mail server is not responding. Try again in a moment." />;
 

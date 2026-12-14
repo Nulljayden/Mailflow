@@ -85,8 +85,8 @@ router.delete('/app-passwords/:id', (req, res) => {
 router.get('/connect-info', (req, res) => {
   res.json({
     username: req.user.email,
-    imap: { host: config.hostname, port: 993, security: 'SSL/TLS' },
-    smtp: { host: config.hostname, port: 465, security: 'SSL/TLS', altPort: 587, altSecurity: 'STARTTLS' },
+    imap: { host: config.hostname, port: config.publicPorts.imaps, security: 'SSL/TLS' },
+    smtp: { host: config.hostname, port: config.publicPorts.submissions, security: 'SSL/TLS', altPort: config.publicPorts.submission, altSecurity: 'STARTTLS' },
     sieve: { host: config.hostname, port: 4190 },
     sso: oidcStatus(),
   });
@@ -108,13 +108,13 @@ router.post('/apple-profile', (req, res) => {
 <key>EmailAddress</key><string>${x(req.user.email)}</string>
 <key>IncomingMailServerAuthentication</key><string>EmailAuthPassword</string>
 <key>IncomingMailServerHostName</key><string>${x(config.hostname)}</string>
-<key>IncomingMailServerPortNumber</key><integer>993</integer>
+<key>IncomingMailServerPortNumber</key><integer>${config.publicPorts.imaps}</integer>
 <key>IncomingMailServerUseSSL</key><true/>
 <key>IncomingMailServerUsername</key><string>${x(req.user.email)}</string>
 <key>IncomingPassword</key><string>${x(pw)}</string>
 <key>OutgoingMailServerAuthentication</key><string>EmailAuthPassword</string>
 <key>OutgoingMailServerHostName</key><string>${x(config.hostname)}</string>
-<key>OutgoingMailServerPortNumber</key><integer>465</integer>
+<key>OutgoingMailServerPortNumber</key><integer>${config.publicPorts.submissions}</integer>
 <key>OutgoingMailServerUseSSL</key><true/>
 <key>OutgoingMailServerUsername</key><string>${x(req.user.email)}</string>
 <key>OutgoingPasswordSameAsIncomingPassword</key><true/>

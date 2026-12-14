@@ -19,17 +19,22 @@ function listenAll(apps) {
     try { return { cert: fs.readFileSync(`${config.dataDir}/certs/fullchain.pem`), key: fs.readFileSync(`${config.dataDir}/certs/privkey.pem`) }; }
     catch (e) { log.error('cannot load TLS certificate', { err: e.message }); return null; }
   };
+  const listen = (server, port, label, host) => {
+    server.on('error', (e) => log.error(`cannot listen on port ${port} (${label}): ${e.code === 'EADDRINUSE' ? 'another program or container already uses this port - pick another one' : e.message}`));
+    return server.listen(port, host, () => log.info(`${label} on :${port}`));
+  };
   if (config.behindProxy) {
-    servers.proxy = http.createServer(apps.main).listen(config.proxyPort, () => log.info(`web UI (behind reverse proxy) on :${config.proxyPort}`));
+    servers.proxy = listen(http.createServer(apps.main), config.proxyPort, config.webMode === 'tunnel' ? 'web UI (for the Cloudflare Tunnel)' : 'web UI (behind reverse proxy)');
   } else {
-    servers.https = https.createServer({ ...loadCert(), minVersion: 'TLSv1.2' }, apps.main)
-      .listen(config.httpsPort, () => log.info(`web UI on https://:${config.httpsPort}`));
+    servers.https = listen(https.createServer({ ...loadCert(), minVersion: 'TLSv1.2' }, apps.main), config.httpsPort, 'web UI (https)');
     servers.reloadCert = () => {
       const c = loadCert();
       if (c) { servers.https.setSecureContext({ ...c, minVersion: 'TLSv1.2' }); log.info('web certificate reloaded'); }
     };
   }
-  servers.http = http.createServer(apps.plain).listen(config.httpPort, () => log.info(`http (ACME + redirect) on :${config.httpPort}`));
+  // Port 80: Let's Encrypt HTTP challenge, redirect to https, and the setup wizard before anything is configured.
+  const needHttp = !config.behindProxy || config.setupMode || (config.tlsMode === 'acme' && config.acmeChallenge === 'http');
+  if (needHttp && config.httpPort !== config.proxyPort) servers.http = listen(http.createServer(apps.plain), config.httpPort, 'http (ACME / redirect / setup)');
   servers.internal = http.createServer(apps.internal).listen(config.internalPort, '127.0.0.1');
   return servers;
 }
@@ -59,6 +64,7 @@ async function main() {
   const compose = await import('./routes/compose.js');
   const settings = await import('./routes/settings.js');
   const admin = await import('./routes/admin.js');
+  const setup = await import('./routes/setup.js');
   const dns = await import('./dns.js');
   const acme = await import('./acme.js');
 
@@ -81,9 +87,9 @@ async function main() {
     res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?>
 <clientConfig version="1.1"><emailProvider id="${domain}"><domain>${domain}</domain>
 <displayName>${domain} mail</displayName><displayShortName>${domain}</displayShortName>
-<incomingServer type="imap"><hostname>${h}</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></incomingServer>
-<outgoingServer type="smtp"><hostname>${h}</hostname><port>465</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></outgoingServer>
-<outgoingServer type="smtp"><hostname>${h}</hostname><port>587</port><socketType>STARTTLS</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></outgoingServer>
+<incomingServer type="imap"><hostname>${h}</hostname><port>${config.publicPorts.imaps}</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></incomingServer>
+<outgoingServer type="smtp"><hostname>${h}</hostname><port>${config.publicPorts.submissions}</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></outgoingServer>
+<outgoingServer type="smtp"><hostname>${h}</hostname><port>${config.publicPorts.submission}</port><socketType>STARTTLS</socketType><username>%EMAILADDRESS%</username><authentication>password-cleartext</authentication></outgoingServer>
 <documentation url="${config.webUrl}/#/settings/apps"><descr lang="en">Create an app password in webmail Settings - Mail apps</descr></documentation>
 </emailProvider></clientConfig>`);
   };
@@ -93,8 +99,8 @@ async function main() {
     const x = (s) => String(s).replace(/[<>&]/g, '');
     res.type('application/xml').send(`<?xml version="1.0" encoding="utf-8"?>
 <Autodiscover xmlns="http://schemas.microsoft.com/exchange/autodiscover/responseschema/2006"><Response xmlns="http://schemas.microsoft.com/exchange/autodiscover/outlook/responseschema/2006a"><Account><AccountType>email</AccountType><Action>settings</Action>
-<Protocol><Type>IMAP</Type><Server>${config.hostname}</Server><Port>993</Port><LoginName>${x(email)}</LoginName><SPA>off</SPA><SSL>on</SSL><AuthRequired>on</AuthRequired></Protocol>
-<Protocol><Type>SMTP</Type><Server>${config.hostname}</Server><Port>465</Port><LoginName>${x(email)}</LoginName><SPA>off</SPA><SSL>on</SSL><AuthRequired>on</AuthRequired></Protocol>
+<Protocol><Type>IMAP</Type><Server>${config.hostname}</Server><Port>${config.publicPorts.imaps}</Port><LoginName>${x(email)}</LoginName><SPA>off</SPA><SSL>on</SSL><AuthRequired>on</AuthRequired></Protocol>
+<Protocol><Type>SMTP</Type><Server>${config.hostname}</Server><Port>${config.publicPorts.submissions}</Port><LoginName>${x(email)}</LoginName><SPA>off</SPA><SSL>on</SSL><AuthRequired>on</AuthRequired></Protocol>
 </Account></Response></Autodiscover>`);
   });
   publicRoutes.get('/healthz', (req, res) => res.json({ ok: true }));
@@ -119,6 +125,7 @@ async function main() {
   app.get('/auth/login', auth.loginRedirect);
   app.get('/auth/callback', auth.loginCallback);
   app.post('/auth/logout', auth.logout);
+  app.use('/api/setup', express.json({ limit: '256kb' }), setup.router);
 
   const api = express.Router();
   api.use(express.json({ limit: `${config.maxMessageMb + 5}mb` }));
@@ -147,9 +154,12 @@ async function main() {
   plain.disable('x-powered-by');
   plain.use(publicRoutes);
   plain.use((req, res) => {
-    if (config.behindProxy) return app(req, res);
+    // Before setup (or behind a proxy) serve the app over plain http so the wizard is reachable on the LAN.
+    if (config.behindProxy || config.setupMode) return app(req, res);
+    // The wizard page that just applied settings over http keeps polling this until the restart is done.
+    if (req.method === 'GET' && req.path === '/api/setup/status') return app(req, res);
     const host = (req.headers.host || config.hostname).replace(/:\d+$/, '');
-    res.redirect(301, `https://${host}${config.httpsPort === 443 ? '' : `:${config.httpsPort}`}${req.originalUrl}`);
+    res.redirect(301, `https://${host}${config.publicPorts.https === 443 ? '' : `:${config.publicPorts.https}`}${req.originalUrl}`);
   });
 
   // ---------- internal: Dovecot asks us whether an app password is valid ----------
@@ -164,6 +174,11 @@ async function main() {
 
   apps.main = app; apps.plain = plain; apps.internal = internal;
   acme.onCertChange(() => servers.reloadCert?.());
+
+  if (config.setupMode) {
+    log.warn('Mailflow is not set up yet: open the web UI and follow the setup wizard (the setup code is in the container log)');
+    return;
+  }
 
   // ---------- background jobs ----------
   const every = (ms, fn, name) => {
@@ -183,6 +198,10 @@ async function main() {
   }
   if (config.cloudflare.token && config.cloudflare.manageRecords) {
     setTimeout(async () => {
+      if (config.tunnel.builtIn && config.tunnel.tunnelId) {
+        try { const t = await dns.cfConfigureTunnel(); log.info('cloudflare tunnel routes', { hostnames: t.routes.map((r) => r.hostname), service: t.routes[0]?.service }); }
+        catch (e) { log.warn('could not add hostnames to the Cloudflare Tunnel (add them by hand in Zero Trust)', { err: e.message }); }
+      }
       try { if (!dns.ddnsState().ip) await dns.runDdns(); const r = await dns.cfApplyAll(); log.info('cloudflare records', { changed: r.filter((x) => !/unchanged/.test(x.result)).map((x) => `${x.type} ${x.name}: ${x.result}`) }); }
       catch (e) { log.warn('cloudflare record sync failed', { err: e.message }); }
     }, 8000);

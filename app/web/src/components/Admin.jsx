@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { LayoutDashboard, Users, AtSign, Globe, Send, Inbox, RefreshCw, Plus, Trash2, Pencil, CheckCircle2, XCircle, AlertTriangle, Cloud, Lock } from 'lucide-react';
+import { LayoutDashboard, Users, AtSign, Globe, Send, Inbox, RefreshCw, Plus, Trash2, Pencil, CheckCircle2, XCircle, AlertTriangle, Cloud, Lock, Wand2, CircleDashed, Settings2 } from 'lucide-react';
 import { api } from '../api.js';
 import { useApp, Dialog, Switch, Copyable, Spinner } from './ui.jsx';
 import { formatSize } from '../util.js';
 
-const TABS = [['overview', 'Overview', LayoutDashboard], ['users', 'Users', Users], ['aliases', 'Aliases & groups', AtSign], ['dns', 'DNS records', Globe], ['deliverability', 'Deliverability', Send], ['queue', 'Mail queue', Inbox]];
+const TABS = [['overview', 'Overview', LayoutDashboard], ['setup', 'Setup', Wand2], ['users', 'Users', Users], ['aliases', 'Aliases & groups', AtSign], ['dns', 'DNS records', Globe], ['deliverability', 'Deliverability', Send], ['queue', 'Mail queue', Inbox]];
 
 export default function Admin({ tab }) {
   const { navigate } = useApp();
@@ -16,6 +16,7 @@ export default function Admin({ tab }) {
       </nav>
       <div className="page-body">
         {tab === 'overview' && <Overview />}
+        {tab === 'setup' && <SetupTab />}
         {tab === 'users' && <UsersTab />}
         {tab === 'aliases' && <Aliases />}
         {tab === 'dns' && <Dns />}
@@ -93,6 +94,51 @@ function Overview() {
         <dt>Outbound relay</dt><dd>{d.relay ? `${d.relay.host}:${d.relay.port}` : <span>none - sending directly <a href="#/admin/deliverability" onClick={(e) => { e.preventDefault(); navigate({ view: 'admin', tab: 'deliverability' }); }}>(check deliverability)</a></span>}</dd>
       </dl>
     </div>
+  </>;
+}
+
+function SetupTab() {
+  const [d, load, busy] = useLoad('/api/setup/checklist');
+  const { toast, navigate } = useApp();
+  const [routes, setRoutes] = useState(null);
+  const go = (tab) => navigate({ view: 'admin', tab });
+  const addRoutes = async () => {
+    try { setRoutes(await api.post('/api/setup/tunnel/routes')); toast('Tunnel hostnames added'); load(); } catch (e) { toast(e.message, { kind: 'error' }); }
+  };
+  const finish = async () => { await api.post('/api/setup/finish'); toast('Nice - your mail server is live'); load(); };
+  const actionFor = (i) => {
+    if (i.action === 'dns') return <button className="btn sm" onClick={() => go('dns')}>DNS records</button>;
+    if (i.action === 'deliverability') return <button className="btn sm" onClick={() => go('deliverability')}>{i.id === 'test' ? 'Send test' : 'Details'}</button>;
+    if (i.action === 'cert') return <button className="btn sm" onClick={() => go('overview')}>Certificate</button>;
+    if (i.action === 'tunnelRoutes' && i.canAutomate) return <button className="btn sm" onClick={addRoutes}>Add automatically</button>;
+    return null;
+  };
+  const Icon = ({ ok }) => (ok === true ? <CheckCircle2 size={22} color="var(--ok)" /> : ok === false ? <XCircle size={22} color="var(--danger)" /> : <CircleDashed size={22} color="var(--faint)" />);
+  return <>
+    <div className="row wrap" style={{ justifyContent: 'space-between' }}>
+      <div><h2>Setup</h2><p className="lead" style={{ marginBottom: 14 }}>A go-live checklist for your server. Green means done; grey means worth a look.</p></div>
+      <div className="row">
+        <button className="btn" onClick={load} disabled={busy}><RefreshCw size={16} /> Re-check</button>
+        <a className="btn" href="#/setup" style={{ textDecoration: 'none', color: 'inherit' }}><Settings2 size={16} /> Change server settings</a>
+      </div>
+    </div>
+    {!d ? <Spinner /> : <div className="card">
+      {d.items.map((i) => (
+        <div key={i.id} className="checklist-item">
+          <span className="ci-icon"><Icon ok={i.ok} /></span>
+          <div className="ci-body">
+            <div className="ci-title">{i.title}</div>
+            <div className="ci-detail">{i.detail}</div>
+            {i.id === 'tunnelRoutes' && <table className="tbl" style={{ marginTop: 8 }}><tbody>{i.hostnames.map((h) => <tr key={h}><td className="mono">{h}</td><td className="mono">{i.service}</td></tr>)}</tbody></table>}
+            {i.id === 'tunnelRoutes' && routes && <div className="muted small" style={{ marginTop: 6 }}>Routes saved ({routes.kept} existing route{routes.kept === 1 ? '' : 's'} kept). DNS: {routes.dns.map((x) => `${x.name} ${x.result}`).join(', ')}</div>}
+          </div>
+          {actionFor(i)}
+        </div>
+      ))}
+      <div className="row" style={{ justifyContent: 'flex-end', marginTop: 12 }}>
+        {d.finished ? <span className="muted small">Marked as finished. Everything stays available here.</span> : <button className="btn primary" onClick={finish}>Mark setup as finished</button>}
+      </div>
+    </div>}
   </>;
 }
 

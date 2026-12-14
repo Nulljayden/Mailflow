@@ -2,14 +2,15 @@
 
 A complete, self-hosted email server in **one container**: receiving and sending mail, spam filtering, a Gmail/Outlook-style webmail, an admin panel, single sign-on for every user, automatic certificates, and dynamic-DNS support for home connections.
 
-You run one container, forward a few ports, point your DNS at it, and everyone in your SSO gets an inbox.
+You run one container, open it in a browser, and a **step-by-step setup wizard** takes you through domain, DNS, certificates, ports, SSO and sending. After that, everyone in your SSO gets an inbox.
 
 | Inside the container | Job |
 | --- | --- |
 | **Postfix** | Sends and receives mail (SMTP) |
 | **Dovecot** | Stores mailboxes, serves IMAP to phones and desktop apps, runs filters and auto-replies (Sieve) |
 | **Rspamd** + Redis | Spam/virus-pattern filtering, DKIM + ARC signing, SPF/DKIM/DMARC checks on incoming mail |
-| **Mailflow** (Node.js) | Webmail, admin panel, SSO login, app passwords, Let's Encrypt, DDNS, DNS automation |
+| **Mailflow** (Node.js) | Setup wizard, webmail, admin panel, SSO login, app passwords, Let's Encrypt, DDNS, DNS automation |
+| **cloudflared** | Optional built-in Cloudflare Tunnel for webmail |
 
 All state lives in one volume (`/data`), so backups mean copying one folder.
 
@@ -37,6 +38,8 @@ All state lives in one volume (`/data`), so backups mean copying one folder.
 - Auto-configuration for Thunderbird (autoconfig) and Outlook (autodiscover)
 
 **Admin panel**
+- Setup wizard (re-runnable) and a go-live checklist
+- Works directly on 80/443, through a **Cloudflare Tunnel**, or behind your reverse proxy; every port can be moved when other containers already use it
 - Users (auto-created on first SSO login, or ahead of time / via LDAP sync), quotas, admin rights, disable/delete
 - Aliases and **group addresses** (e.g. `team@` delivers to several people, members can send as it), catch-all
 - **DNS page**: every record you need, with live green/red checks, and an "Apply all to Cloudflare" button
@@ -54,83 +57,105 @@ All state lives in one volume (`/data`), so backups mean copying one folder.
 
 ## Quick start
 
-### 1. Prerequisites
-
-- A domain you control, e.g. `example.com`
-- A host with Docker (TrueNAS SCALE, Unraid, Proxmox VM/LXC, any Linux box)
-- An OIDC-capable SSO: Authentik, Keycloak, Authelia, Pocket ID, Zitadel, Kanidm…
-- Ports you can forward on your router: **25, 465, 587, 993, 443** (and **80** unless you use the Cloudflare DNS challenge)
-
-### 2. Create the SSO client
-
-In your identity provider create an **OpenID Connect / OAuth2** application:
-
-| Setting | Value |
-| --- | --- |
-| Client type | Confidential (has a client secret) |
-| Redirect URI | `https://mail.example.com/auth/callback` |
-| Post-logout redirect URI | `https://mail.example.com/` |
-| Scopes | `openid profile email` (+ `groups` if you want the admin/allowed-group options) |
-
-Provider notes:
-- **Authentik**: Applications → Create with provider → OAuth2/OpenID. The issuer is `https://auth.example.com/application/o/<slug>/`. Groups come in the `groups` claim by default.
-- **Keycloak**: Clients → Create → OpenID Connect, Client authentication **on**. Issuer: `https://kc.example.com/realms/<realm>`. Add a *Group Membership* mapper (token claim name `groups`, full group path **off**).
-- **Authelia**: add a client under `identity_providers.oidc.clients` with `redirect_uris` above and scopes `openid profile email groups`. Issuer: `https://auth.example.com`.
-
-Mailbox addresses are made from the SSO **username**: user `jayden` becomes `jayden@example.com`. (Set `MAILBOX_NAMING=email` to use the SSO email claim instead, if it's already on your domain.)
-
-### 3. Configure and start
+### 1. Start it
 
 ```bash
-git clone https://github.com/nulljayden/mailflow.git && cd mailflow
+mkdir mailflow && cd mailflow
 ```
 
 ```bash
-cp .env.example .env
+curl -fsSLO https://raw.githubusercontent.com/nulljayden/mailflow/main/docker-compose.yml
 ```
-
-Edit `.env`; at minimum `MAIL_DOMAIN`, `MAIL_HOSTNAME`, the `OIDC_*` values and `ACME_EMAIL`. Every option is explained in the file. Then:
 
 ```bash
 docker compose up -d
 ```
 
+(Or clone the repo and use its `docker-compose.yml`. If the repository is private, run `docker login ghcr.io` first or build locally by switching `image:` to `build: .`.)
+
+If ports 80/443 (or any other) are already taken by another container, see [Ports](#ports-and-multiple-containers) **before** starting.
+
+### 2. Get the setup code
+
 ```bash
-docker compose logs -f
+docker compose logs mailflow | grep -A2 "Setup code"
 ```
 
-The pre-built image comes from this repo's GitHub Actions (`ghcr.io/nulljayden/mailflow`). If the repository is private, either run `docker login ghcr.io` first or build locally by switching `image:` to `build: .` in `docker-compose.yml`.
+On TrueNAS / Portainer / Unraid, open the container's log and look for **Setup code**.
 
-### 4. Forward ports on your router / firewall
+### 3. Follow the setup wizard
 
-| Port | Needed for |
+Open `http://<your-server's-LAN-IP>/` in a browser (or `https://...:443`, accept the temporary certificate warning), enter the code, and the wizard walks you through:
+
+| Step | What it sets up |
 | --- | --- |
-| 25 | Receiving mail from other servers (**required**) |
-| 443 | Webmail and admin panel |
-| 80 | Let's Encrypt HTTP challenge + redirect (skip with `ACME_CHALLENGE=cloudflare`) |
-| 465, 587 | Phones / desktop apps sending mail |
-| 993 | Phones / desktop apps reading mail |
+| Your domain | `example.com`, the mail hostname (`mail.example.com`), extra domains, mailbox limits |
+| Webmail access | **Directly** (this container serves HTTPS), **Cloudflare Tunnel** (built in, or your own cloudflared), or **your own reverse proxy** |
+| DNS & your IP | Cloudflare (Mailflow creates every DNS record and keeps your IP updated) or another provider (static IP / DDNS update URL) |
+| Certificates | Let's Encrypt via Cloudflare DNS or port 80, your own certificate, or self-signed for testing |
+| Ports & router | A port-forwarding table for your router, and `.env` lines if you need different ports |
+| Sign-in (SSO) | Shows the exact redirect URI, step-by-step help for Authentik / Keycloak / Authelia, and a **Test connection** button |
+| Sending mail | Direct or through a relay (presets for SMTP2GO, Brevo, Amazon SES, Mailgun), with an outbound port-25 test and a relay login test |
+| Review & apply | Saves to `data/config/settings.json` and restarts the services (~20 s) |
 
-### 5. DNS
+Each step has test buttons that check things for real before you continue (tunnel token, Cloudflare token and zone access, SSO discovery, port 25, relay login, whether your hostname points at your IP).
 
-Sign in at `https://mail.example.com` (the first sign-in may show a certificate warning until Let's Encrypt finishes; see below). Open **Admin → DNS records**. It lists every record with its exact value and checks them live:
+### 4. Sign in and finish the checklist
 
-| Record | Example |
-| --- | --- |
-| `A mail.example.com` | your public IP (DDNS keeps it updated) |
-| `MX example.com` | `10 mail.example.com` |
-| `TXT example.com` (SPF) | `v=spf1 mx ~all` (+ your relay's include) |
-| `TXT mail._domainkey.example.com` (DKIM) | generated for you |
-| `TXT _dmarc.example.com` | `v=DMARC1; p=quarantine; …` |
-| MTA-STS, TLS-RPT, autoconfig, autodiscover, SRV | optional but recommended |
+Open the webmail address the wizard shows and sign in with SSO. The first admin lands on **Admin → Setup**, a go-live checklist: SSO, tunnel connection, DNS records, certificate, sending, test email. Everything green = done.
 
-With `CLOUDFLARE_API_TOKEN` set, these are created for you on startup (and with the **Apply all to Cloudflare** button). Make sure the `mail` record is **DNS only (grey cloud)**: Cloudflare's proxy doesn't carry mail. Mailflow creates it that way.
+You can re-open the wizard any time from **Admin → Setup → Change server settings**. If SSO ever breaks and nobody can sign in, open `https://<webmail>/#/setup` and use the setup code (`docker exec mailflow cat /data/secrets/setup.token`).
 
-Also ask your ISP / VPS provider to set the **reverse DNS (PTR)** of your IP to `mail.example.com`, unless you use a relay (next section).
+### Prefer config files?
 
-### 6. Certificates
+Everything the wizard does can also be set as environment variables in `.env` (see [`.env.example`](.env.example)). Anything set there wins and shows as **locked** in the wizard.
 
-With `TLS_MODE=acme` the container starts with a temporary self-signed certificate, then requests a Let's Encrypt certificate once `MAIL_HOSTNAME` resolves to your IP. It covers the mail hostname plus `mta-sts.`, `autoconfig.` and `autodiscover.` names that point at you, and renews automatically. Postfix and Dovecot reload it without a restart. Check progress in **Admin → Overview → TLS certificate**.
+---
+
+## Cloudflare Tunnel
+
+Use it when you don't want to (or can't) forward 80/443, or another container already uses them.
+
+- **Webmail needs its own name**, e.g. `webmail.example.com`. The mail hostname (`mail.example.com`) must keep pointing straight at your IP with a grey-cloud (DNS only) record, because mail apps and other mail servers connect to it on mail ports, which a tunnel can't carry.
+- **Mail ports still need forwarding** on your router: 25, 465, 587, 993. Cloudflare's tunnel only carries web traffic.
+- **Built-in cloudflared**: create a tunnel in Zero Trust → Networks → Tunnels, paste its token into the wizard. Mailflow runs it inside the container.
+  If your Cloudflare API token also has **Account → Cloudflare Tunnel → Edit**, Mailflow adds its public hostnames to the tunnel (keeping your other routes) and creates the proxied DNS records itself. Otherwise add these public hostnames to the tunnel by hand, all pointing to `http://localhost:8080`:
+  `webmail.example.com`, `mta-sts.example.com`, `autoconfig.example.com`, `autodiscover.example.com`.
+- **Your own cloudflared container**: same hostnames, service `http://mailflow:8080` (same Docker network) and uncomment the 8080 port in `docker-compose.yml` if cloudflared runs elsewhere.
+- **Certificate for mail**: use *Let's Encrypt using Cloudflare DNS* (no port 80 needed).
+
+---
+
+## Ports and multiple containers
+
+`docker-compose.yml` publishes each port on the host **with the same number the container listens on**, so one line in `.env` moves both sides. Create `.env` next to `docker-compose.yml`:
+
+```env
+# example: NPM already has 80/443, another mail container has 25/993
+HTTP_PORT=8088
+HTTPS_PORT=8443
+SMTP_PORT=2525
+IMAPS_PORT=10993
+```
+
+Then `docker compose up -d`. The wizard's **Ports & router** step generates these lines for you.
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `SMTP_PORT` | 25 | Host port can be anything, but your **router must forward internet port 25** to it: other mail servers only ever use 25 |
+| `SUBMISSIONS_PORT` | 465 | Mail apps sending (SSL/TLS) |
+| `SUBMISSION_PORT` | 587 | Mail apps sending (STARTTLS) |
+| `IMAPS_PORT` | 993 | Mail apps reading |
+| `HTTP_PORT` | 80 | First-run setup, Let's Encrypt HTTP check, redirect. Let's Encrypt always arrives on internet port 80, so if 80 is taken use the Cloudflare DNS challenge |
+| `HTTPS_PORT` | 443 | Webmail in direct mode |
+| `PROXY_HTTP_PORT` | 8080 | Webmail for a tunnel or reverse proxy |
+| `SIEVE_PORT` | 4190 | ManageSieve (optional) |
+
+If your router forwards a **different internet port** (e.g. internet 993 → host 10993), set the port mail apps should use in the wizard (or `PUBLIC_IMAPS_PORT`, `PUBLIC_SUBMISSIONS_PORT`, `PUBLIC_SUBMISSION_PORT`, `PUBLIC_HTTPS_PORT`). Auto-configuration, the iPhone profile and the settings page then hand out the right numbers.
+
+On TrueNAS / Portainer / Unraid without compose: set the same number on both sides of the port mapping and add the matching variable to the container's environment. Or, simply map a different host port to the default container port (e.g. host 2525 → container 25) without setting anything.
+
+Avoid 8081 for `PROXY_HTTP_PORT`: the container uses it internally.
 
 ---
 
@@ -189,26 +214,18 @@ Users go to **Settings → Mail apps & devices**:
 
 ## Running behind your own reverse proxy
 
-If 443 is already taken by Traefik / Nginx Proxy Manager / Caddy:
-
-```env
-BEHIND_PROXY=true
-PROXY_HTTP_PORT=8080
-ACME_CHALLENGE=cloudflare   # IMAP/SMTP still need a certificate (or TLS_MODE=manual)
-```
-
-Publish `8080` instead of `443`/`80`, and point your proxy at `http://mailflow:8080`. Mail ports (25/465/587/993) must still go straight to the container; reverse proxies don't carry SMTP/IMAP.
+Pick **My own reverse proxy** in the wizard (or `WEB_MODE=proxy` + `WEB_URL`). Webmail is then plain HTTP on `PROXY_HTTP_PORT` (8080) for Traefik / Nginx Proxy Manager / Caddy to forward to (`http://mailflow:8080` on the same Docker network). Mail ports (25/465/587/993) must still go straight to the container; reverse proxies don't carry SMTP/IMAP. For the mail certificate use the Cloudflare DNS challenge or put your proxy's certificate in `data/certs/` (manual mode).
 
 ---
 
 ## Backups, updates, logs
 
 - **Back up** the `./data` folder: mailboxes (Maildir), `mailflow.db` (users, settings, contacts), `dkim/` (losing these breaks DKIM until DNS is updated), `certs/`, `secrets/`. Stopping the container first gives a perfectly consistent copy; a snapshot (ZFS/TrueNAS) while running is fine too.
-- **Update**: `docker compose pull && docker compose up -d`. Configs are regenerated from `.env` at every start; your data is untouched.
+- **Update**: `docker compose pull && docker compose up -d`. Configs are regenerated at every start from the wizard's settings (`data/config/settings.json`) and `.env`; your data is untouched.
 - **Logs**: `docker compose logs -f`. All services log to the container output.
 - **Restore**: put the `data` folder back and start the container.
 
-`/data` layout: `mail/<domain>/<user>/Maildir`, `mailflow.db`, `dkim/<domain>.mail.key`, `certs/`, `secrets/`, `postfix/` (queue), `redis/` (spam-filter learning), `generated/` (rebuilt automatically).
+`/data` layout: `config/settings.json` (wizard settings), `mail/<domain>/<user>/Maildir`, `mailflow.db`, `dkim/<domain>.mail.key`, `certs/`, `secrets/`, `postfix/` (queue), `redis/` (spam-filter learning), `generated/` (rebuilt automatically).
 
 ---
 
@@ -216,6 +233,9 @@ Publish `8080` instead of `443`/`80`, and point your proxy at `http://mailflow:8
 
 | Symptom | Check |
 | --- | --- |
+| Can't find the setup code | `docker exec mailflow cat /data/secrets/setup.token` |
+| Log says "cannot listen on port …: another program or container already uses this port" | Change that port, see [Ports](#ports-and-multiple-containers) |
+| Tunnel not connecting | Admin → Setup shows the status; the container log shows cloudflared's messages. Check the token, and that the container can reach the internet on port 7844 |
 | "Single sign-on is unavailable" | The container must reach `OIDC_ISSUER` (try `docker exec mailflow curl -s $OIDC_ISSUER/.well-known/openid-configuration`). Check the redirect URI matches exactly. |
 | Sign-in works but "not in the group that is allowed" | Add `groups` to the client's scopes and make sure the claim is sent. |
 | Certificate stays self-signed | Admin → Overview shows the Let's Encrypt error. Usually the `A` record doesn't point at you yet or port 80 isn't forwarded. Use `ACME_STAGING=true` while experimenting (rate limits). |
@@ -259,7 +279,10 @@ All options are in [`.env.example`](.env.example) with comments. The most import
 | `MAX_MESSAGE_SIZE_MB` | `50` | Largest attachment total |
 | `DMARC_POLICY` | `quarantine` | Suggested DMARC policy |
 | `MTA_STS_MODE` | `testing` | Switch to `enforce` once everything works |
-| `BEHIND_PROXY` | `false` | Serve webmail as HTTP for your own reverse proxy |
+| `WEB_MODE` | `direct` | `direct`, `tunnel` (Cloudflare Tunnel) or `proxy` (your reverse proxy) |
+| `WEB_URL` | `https://$MAIL_HOSTNAME` | Webmail address (required for tunnel/proxy) |
+| `CLOUDFLARE_TUNNEL_TOKEN` | – | Runs the built-in Cloudflare Tunnel |
+| `SMTP_PORT` … `PROXY_HTTP_PORT` | standard | See [Ports](#ports-and-multiple-containers) |
 | `ENABLE_IPV6` | `false` | Listen on IPv6 too |
 
 ## Development
