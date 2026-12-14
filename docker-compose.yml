@@ -1,0 +1,25 @@
+# Mailflow - all-in-one mail server (Postfix + Dovecot + Rspamd + webmail + admin)
+# 1. cp .env.example .env   and fill it in
+# 2. docker compose up -d
+# 3. open https://<MAIL_HOSTNAME>  and sign in with SSO
+services:
+  mailflow:
+    # Pre-built image from this repo's GitHub Actions. To build locally instead, comment
+    # out "image" and uncomment "build".
+    image: ghcr.io/nulljayden/mailflow:latest
+    # build: .
+    container_name: mailflow
+    hostname: ${MAIL_HOSTNAME}
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "25:25"     # receive mail from the internet (required)
+      - "465:465"   # mail apps sending (SMTPS)
+      - "587:587"   # mail apps sending (STARTTLS)
+      - "993:993"   # mail apps reading (IMAPS)
+      - "80:80"     # Let's Encrypt + redirect to https (not needed with ACME_CHALLENGE=cloudflare)
+      - "443:443"   # webmail + admin
+      # - "4190:4190" # ManageSieve (optional, for desktop filter editors)
+    volumes:
+      - ./data:/data  # EVERYTHING lives here: mail, database, DKIM keys, certificates. Back it up.
+    stop_grace_period: 30s

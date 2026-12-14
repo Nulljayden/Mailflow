@@ -1,0 +1,7 @@
+# App passwords are checked by the Mailflow web app (loopback only).
+introspection_mode = post
+introspection_url = http://127.0.0.1:8081/introspect
+username_attribute = username
+active_attribute = active
+active_value = true
+force_introspection = yes

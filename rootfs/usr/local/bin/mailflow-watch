@@ -1,0 +1,21 @@
+#!/bin/bash
+# Reloads Postfix/Dovecot when the web app rewrites lookup tables or installs a new certificate.
+sum() { cat "$@" 2>/dev/null | md5sum; }
+maps=(/data/generated/postfix-mailboxes /data/generated/postfix-aliases /data/generated/postfix-senders)
+certs=(/data/certs/fullchain.pem /data/certs/privkey.pem)
+last_maps=""; last_certs=$(sum "${certs[@]}")
+while true; do
+  m=$(sum "${maps[@]}")
+  if [ "$m" != "$last_maps" ]; then
+    postfix status >/dev/null 2>&1 && postfix reload >/dev/null 2>&1 && echo "mailflow-watch: postfix reloaded (address tables changed)"
+    last_maps=$m
+  fi
+  c=$(sum "${certs[@]}")
+  if [ "$c" != "$last_certs" ]; then
+    sleep 2
+    postfix reload >/dev/null 2>&1; doveadm reload >/dev/null 2>&1
+    echo "mailflow-watch: new TLS certificate loaded into postfix + dovecot"
+    last_certs=$(sum "${certs[@]}")
+  fi
+  sleep 5
+done

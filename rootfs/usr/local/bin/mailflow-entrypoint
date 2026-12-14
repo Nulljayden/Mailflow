@@ -1,0 +1,153 @@
+#!/bin/bash
+# Prepares /data, renders configs for Postfix/Dovecot/Rspamd from env vars, then starts everything under supervisord.
+set -euo pipefail
+log() { echo "mailflow-init: $*"; }
+die() { echo "mailflow-init: ERROR: $*" >&2; exit 1; }
+
+: "${MAIL_DOMAIN:?Set MAIL_DOMAIN, e.g. MAIL_DOMAIN=example.com}"
+export MAIL_DOMAIN=${MAIL_DOMAIN,,}
+export MAIL_HOSTNAME=${MAIL_HOSTNAME:-mail.$MAIL_DOMAIN}; MAIL_HOSTNAME=${MAIL_HOSTNAME,,}
+export DKIM_SELECTOR=${DKIM_SELECTOR:-mail}
+export DEFAULT_QUOTA_MB=${DEFAULT_QUOTA_MB:-10240}
+export TLS_MODE=${TLS_MODE:-acme}
+MAX_MB=${MAX_MESSAGE_SIZE_MB:-50}
+DATA=/data
+DOMAINS=$(echo "$MAIL_DOMAIN ${EXTRA_DOMAINS:-}" | tr ',;' '  ' | tr '[:upper:]' '[:lower:]' | xargs -n1 | awk 'NF && !seen[$0]++')
+if [ "${ENABLE_IPV6:-false}" = "true" ]; then export DOVECOT_LISTEN="*, ::"; INET_PROTOCOLS=all; else export DOVECOT_LISTEN="*"; INET_PROTOCOLS=ipv4; fi
+
+log "domains: $(echo $DOMAINS) | hostname: $MAIL_HOSTNAME"
+
+# ---------- data layout ----------
+mkdir -p $DATA/mail $DATA/dkim $DATA/certs $DATA/generated $DATA/secrets $DATA/redis $DATA/tmp
+chown vmail:vmail $DATA $DATA/mail $DATA/generated $DATA/tmp $DATA/certs
+chown redis:redis $DATA/redis
+chown root:vmail $DATA/secrets && chmod 750 $DATA/secrets
+chown _rspamd:vmail $DATA/dkim && chmod 750 $DATA/dkim
+for f in mailboxes aliases senders; do [ -f $DATA/generated/postfix-$f ] || install -o vmail -g vmail -m 644 /dev/null $DATA/generated/postfix-$f; done
+[ -f $DATA/generated/dovecot-users ] || install -o vmail -g vmail -m 644 /dev/null $DATA/generated/dovecot-users
+
+
+# ---------- secrets ----------
+[ -s $DATA/secrets/master.pw ] || openssl rand -hex 24 > $DATA/secrets/master.pw
+[ -s $DATA/secrets/session.key ] || openssl rand -hex 32 > $DATA/secrets/session.key
+chown root:vmail $DATA/secrets/* && chmod 640 $DATA/secrets/*
+# The web app's master login only works from inside the container.
+echo "mailflow-master:$(doveadm pw -s SHA512-CRYPT -p "$(cat $DATA/secrets/master.pw)")::::::allow_nets=127.0.0.1/32" > /etc/dovecot/master-users
+chown root:dovecot /etc/dovecot/master-users && chmod 640 /etc/dovecot/master-users
+
+# ---------- DKIM keys (one per domain) ----------
+for d in $DOMAINS; do
+  key=$DATA/dkim/$d.$DKIM_SELECTOR.key
+  if [ ! -s "$key" ]; then
+    log "generating DKIM key for $d"
+    openssl genrsa -out "$key" 2048 2>/dev/null
+  fi
+  openssl rsa -in "$key" -pubout -out "$DATA/dkim/$d.$DKIM_SELECTOR.pub" 2>/dev/null
+  chown _rspamd:vmail "$key" "$DATA/dkim/$d.$DKIM_SELECTOR.pub"; chmod 600 "$key"; chmod 644 "$DATA/dkim/$d.$DKIM_SELECTOR.pub"
+done
+
+# ---------- TLS certificate ----------
+if [ ! -s $DATA/certs/fullchain.pem ] || [ ! -s $DATA/certs/privkey.pem ]; then
+  [ "$TLS_MODE" = "manual" ] && log "WARNING: TLS_MODE=manual but /data/certs/fullchain.pem + privkey.pem are missing; using a temporary self-signed cert"
+  log "creating temporary self-signed certificate for $MAIL_HOSTNAME"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$MAIL_HOSTNAME" \
+    -addext "subjectAltName=DNS:$MAIL_HOSTNAME" -keyout $DATA/certs/privkey.pem -out $DATA/certs/fullchain.pem 2>/dev/null
+  touch $DATA/certs/.selfsigned
+fi
+chown -R vmail:vmail $DATA/certs; chmod 600 $DATA/certs/privkey.pem
+
+# ---------- Dovecot ----------
+envsubst '${DOVECOT_LISTEN} ${DEFAULT_QUOTA_MB} ${MAIL_DOMAIN} ${MAIL_HOSTNAME}' < /etc/mailflow/dovecot/dovecot.conf > /etc/dovecot/dovecot.conf
+cp /etc/mailflow/dovecot/dovecot-oauth2.conf.ext /etc/dovecot/
+mkdir -p /etc/dovecot/sieve/before.d
+cp /etc/mailflow/dovecot/spam.sieve /etc/dovecot/sieve/before.d/10-spam.sieve
+sievec /etc/dovecot/sieve/before.d/10-spam.sieve
+[ -s /usr/share/dovecot/dh.pem ] || openssl dhparam -out /usr/share/dovecot/dh.pem 2048 2>/dev/null
+
+# ---------- Rspamd ----------
+mkdir -p /etc/rspamd/local.d
+for f in /etc/mailflow/rspamd/*; do envsubst '${DKIM_SELECTOR}' < "$f" > "/etc/rspamd/local.d/$(basename "$f")"; done
+# Replace the distro's default controller password with a random one (the controller is loopback-only anyway).
+[ -s $DATA/secrets/rspamd.pw ] || openssl rand -hex 16 > $DATA/secrets/rspamd.pw
+echo "password = \"$(rspamadm pw -q -p "$(cat $DATA/secrets/rspamd.pw)")\";" >> /etc/rspamd/local.d/worker-controller.inc
+mkdir -p /run/rspamd && chown _rspamd:_rspamd /run/rspamd
+
+# ---------- Postfix ----------
+[ -f /etc/postfix/main.cf ] || touch /etc/postfix/main.cf
+if [ ! -d $DATA/postfix ]; then cp -a /var/spool/postfix $DATA/postfix; fi
+VDOMAINS=$(echo $DOMAINS | tr ' ' ',')
+pc() { postconf -e "$@"; }
+pc "compatibility_level = 3.6" "queue_directory = $DATA/postfix" "maillog_file = /dev/stdout" \
+   "myhostname = $MAIL_HOSTNAME" "mydomain = $MAIL_DOMAIN" "myorigin = $MAIL_DOMAIN" "mydestination = localhost" \
+   "mynetworks = 127.0.0.0/8 [::1]/128" "inet_interfaces = all" "inet_protocols = $INET_PROTOCOLS" \
+   "smtpd_banner = \$myhostname ESMTP" "biff = no" "append_dot_mydomain = no" "smtputf8_enable = yes" \
+   "alias_maps =" "alias_database =" "recipient_delimiter = +" \
+   "virtual_mailbox_domains = $VDOMAINS" \
+   "virtual_mailbox_maps = texthash:$DATA/generated/postfix-mailboxes" \
+   "virtual_alias_maps = texthash:$DATA/generated/postfix-aliases" \
+   "smtpd_sender_login_maps = texthash:$DATA/generated/postfix-senders" \
+   "virtual_transport = lmtp:unix:private/dovecot-lmtp" \
+   "message_size_limit = $(( MAX_MB * 1024 * 1024 * 14 / 10 ))" "mailbox_size_limit = 0" \
+   "smtpd_tls_cert_file = $DATA/certs/fullchain.pem" "smtpd_tls_key_file = $DATA/certs/privkey.pem" \
+   "smtpd_tls_security_level = may" "smtpd_tls_auth_only = yes" "smtpd_tls_loglevel = 1" "smtpd_tls_received_header = yes" \
+   "smtpd_tls_mandatory_protocols = >=TLSv1.2" "smtpd_tls_protocols = !SSLv2, !SSLv3" \
+   "smtp_tls_security_level = may" "smtp_tls_loglevel = 1" "smtp_tls_CAfile = /etc/ssl/certs/ca-certificates.crt" \
+   "smtpd_sasl_type = dovecot" "smtpd_sasl_path = private/auth" "smtpd_sasl_auth_enable = no" \
+   "broken_sasl_auth_clients = yes" \
+   "smtpd_helo_required = yes" "disable_vrfy_command = yes" "strict_rfc821_envelopes = yes" \
+   "smtpd_helo_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_invalid_helo_hostname, reject_non_fqdn_helo_hostname" \
+   "smtpd_sender_restrictions = permit_mynetworks, reject_non_fqdn_sender, reject_unknown_sender_domain" \
+   "smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, defer_unauth_destination" \
+   "smtpd_recipient_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination, reject_unlisted_recipient" \
+   "smtpd_milters = inet:127.0.0.1:11332" "non_smtpd_milters = inet:127.0.0.1:11332" \
+   "milter_default_action = accept" "milter_protocol = 6" \
+   "milter_mail_macros = i {mail_addr} {client_addr} {client_name} {auth_authen}"
+
+# Outbound relay / smarthost
+if [ -n "${RELAY_HOST:-}" ]; then
+  RELAY_PORT=${RELAY_PORT:-587}
+  log "outbound mail goes through relay $RELAY_HOST:$RELAY_PORT"
+  pc "relayhost = [$RELAY_HOST]:$RELAY_PORT" "smtp_tls_security_level = encrypt" "smtp_sasl_tls_security_options = noanonymous"
+  if [ -n "${RELAY_USER:-}" ]; then
+    printf '[%s]:%s %s:%s\n' "$RELAY_HOST" "$RELAY_PORT" "$RELAY_USER" "${RELAY_PASSWORD:-}" > /etc/postfix/relay_passwd
+    chmod 600 /etc/postfix/relay_passwd
+    pc "smtp_sasl_auth_enable = yes" "smtp_sasl_password_maps = texthash:/etc/postfix/relay_passwd" "smtp_sasl_security_options = noanonymous"
+  fi
+  if [ "$RELAY_PORT" = "465" ]; then pc "smtp_tls_wrappermode = yes"; fi
+else
+  pc "relayhost =" "smtp_sasl_auth_enable = no" "smtp_tls_wrappermode = no"
+fi
+
+# master.cf: no chroot (single container), plus submission ports and a loopback port for the web app
+postconf -F '*/*/chroot = n'
+for svc in submission submissions; do
+  postconf -M "$svc/inet=$svc inet n - n - - smtpd"
+  postconf -P "$svc/inet/syslog_name=postfix/$svc" "$svc/inet/smtpd_sasl_auth_enable=yes" \
+    "$svc/inet/smtpd_tls_security_level=encrypt" "$svc/inet/smtpd_tls_auth_only=yes" \
+    "$svc/inet/smtpd_client_restrictions=permit_sasl_authenticated,reject" \
+    "$svc/inet/smtpd_sender_restrictions=reject_sender_login_mismatch,permit_sasl_authenticated,reject" \
+    "$svc/inet/smtpd_relay_restrictions=permit_sasl_authenticated,reject" \
+    "$svc/inet/smtpd_recipient_restrictions=permit_sasl_authenticated,reject" \
+    "$svc/inet/milter_macro_daemon_name=ORIGINATING" "$svc/inet/cleanup_service_name=submission-cleanup"
+done
+postconf -P "submissions/inet/smtpd_tls_wrappermode=yes"
+# Strip the sender's home/mobile IP from mail sent via mail apps (privacy, and avoids residential-IP spam hits)
+postconf -M "submission-cleanup/unix=submission-cleanup unix n - n - 0 cleanup"
+postconf -P "submission-cleanup/unix/header_checks=regexp:/etc/postfix/submission_header_checks"
+printf '%s\n' '/^Received:.*with ESMTPS?A/ IGNORE' '/^X-Originating-IP:/ IGNORE' > /etc/postfix/submission_header_checks
+postconf -M "127.0.0.1:10025/inet=127.0.0.1:10025 inet n - n - - smtpd"
+postconf -P "127.0.0.1:10025/inet/syslog_name=postfix/webmail" "127.0.0.1:10025/inet/mynetworks=127.0.0.0/8" \
+  "127.0.0.1:10025/inet/smtpd_client_restrictions=permit_mynetworks,reject" \
+  "127.0.0.1:10025/inet/smtpd_relay_restrictions=permit_mynetworks,reject" \
+  "127.0.0.1:10025/inet/smtpd_recipient_restrictions=permit_mynetworks,reject" \
+  "127.0.0.1:10025/inet/smtpd_helo_restrictions=" "127.0.0.1:10025/inet/smtpd_sender_restrictions=" \
+  "127.0.0.1:10025/inet/smtpd_tls_security_level=none" "127.0.0.1:10025/inet/milter_macro_daemon_name=ORIGINATING" \
+  "127.0.0.1:10025/inet/smtpd_milters=inet:127.0.0.1:11332" "127.0.0.1:10025/inet/cleanup_service_name=submission-cleanup"
+
+postfix set-permissions >/dev/null 2>&1 || true
+postfix check || die "postfix configuration check failed"
+doveconf -n >/dev/null || die "dovecot configuration check failed"
+
+export DOMAINS_LIST="$VDOMAINS"
+log "starting services"
+exec /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf
