@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import nodemailer from 'nodemailer';
 import { config, validateConfig } from '../config.js';
+import { log } from '../log.js';
 import { db, kvGet, kvSet, now } from '../db.js';
 import {
   listUsers, publicUser, createUser, updateUser, deleteUser, listAliases, saveAlias, deleteAlias,
@@ -16,6 +17,16 @@ import { oidcStatus } from '../auth.js';
 import { dropConnection } from '../imap.js';
 
 export const router = express.Router();
+
+// Evidence trail: every admin change goes to the container log (docker logs mailflow | grep "admin change").
+router.use((req, res, next) => {
+  if (req.method !== 'GET') {
+    const b = req.body && typeof req.body === 'object' ? req.body : {};
+    log.info('admin change', { actor: req.user?.email, method: req.method, path: req.path, ip: req.ip,
+      fields: Object.keys(b).filter((k) => !/pass|secret|token|key/i.test(k)) });
+  }
+  next();
+});
 const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 const exec = promisify(execFile);
 

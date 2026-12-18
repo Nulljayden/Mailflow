@@ -1,0 +1,13 @@
+#!/bin/bash
+# Emergency access to the setup wizard when SSO is broken and no admin can sign in.
+#   docker exec mailflow mailflow-recover
+# Prints a new setup code that works for one hour.
+set -euo pipefail
+DATA=${DATA_DIR:-/data}
+code=$(set +o pipefail; tr -dc 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789' < /dev/urandom | head -c 12)
+echo "${code:0:4}-${code:4:4}-${code:8:4}" > "$DATA/secrets/setup.token"
+touch "$DATA/secrets/recovery.flag"
+chown root:vmail "$DATA/secrets/setup.token" "$DATA/secrets/recovery.flag"
+chmod 640 "$DATA/secrets/setup.token" "$DATA/secrets/recovery.flag"
+echo "Recovery setup code (valid for 1 hour): $(cat "$DATA/secrets/setup.token")"
+echo "Open the webmail address and enter it in the setup wizard."

@@ -26,7 +26,17 @@ function setupCode() {
   try { return normCode(fs.readFileSync(`${config.dataDir}/secrets/setup.token`, 'utf8')); } catch { return ''; }
 }
 const fails = new Map();
+// The setup code only works while the server has no admin yet, or for one hour after someone with shell
+// access runs `docker exec mailflow mailflow-recover` (prints a fresh code). After that, the wizard is for
+// signed-in admins only, so the code in old container logs can't be used to take over the server.
+function codeAllowed() {
+  if (config.setupMode) return true;
+  const admins = db.prepare('SELECT COUNT(*) n FROM users WHERE is_admin = 1 AND enabled = 1').get().n;
+  if (!admins) return true;
+  try { return Date.now() - fs.statSync(`${config.dataDir}/secrets/recovery.flag`).mtimeMs < 3600e3; } catch { return false; }
+}
 function codeOk(req, code) {
+  if (!codeAllowed()) return false;
   const ip = req.ip || req.socket.remoteAddress || '?';
   const f = fails.get(ip) || { n: 0, t: Date.now() };
   if (Date.now() - f.t > 15 * 60e3) { f.n = 0; f.t = Date.now(); }
@@ -59,7 +69,7 @@ router.get('/status', (req, res) => {
 router.post('/unlock', (req, res) => {
   const r = codeOk(req, req.body?.code);
   if (r === 'locked') return res.status(429).json({ error: 'Too many wrong codes. Wait 15 minutes and try again.' });
-  if (!r) return res.status(403).json({ error: 'That setup code is not right. Copy it from the container log.' });
+  if (!r) return res.status(403).json({ error: codeAllowed() ? 'That setup code is not right. Copy it from the container log.' : 'Setup is finished. Sign in as an admin, or run "docker exec mailflow mailflow-recover" for a one-hour recovery code.' });
   res.json({ ok: true });
 });
 
@@ -68,7 +78,7 @@ router.use((req, res, next) => {
   const user = sessionUser(req);
   if (user?.is_admin) { req.user = user; return next(); }
   const r = codeOk(req, req.get('x-setup-code'));
-  if (r === true) return next();
+  if (r === true) { log.warn('setup API used with the setup code', { path: req.path, ip: req.ip }); return next(); }
   res.status(403).json({ error: r === 'locked' ? 'Too many wrong codes. Wait 15 minutes.' : 'Enter the setup code first', needCode: true });
 });
 

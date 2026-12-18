@@ -283,6 +283,7 @@ All options are in [`.env.example`](.env.example) with comments. The most import
 | `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | – | SSO client |
 | `OIDC_ADMIN_GROUP` / `ADMIN_USERS` | – | Who is admin |
 | `OIDC_ALLOWED_GROUP` | – | Restrict who gets a mailbox |
+| `OIDC_CHECK_ACCOUNTS` | `false` | Pause app passwords when the identity provider rejects an account (needs the `offline_access` scope) |
 | `MAILBOX_NAMING` | `username` | `username` or `email` |
 | `TLS_MODE` | `acme` | `acme`, `manual`, `selfsigned` |
 | `ACME_CHALLENGE` | `http` | `http` or `cloudflare` |
@@ -307,3 +308,8 @@ cd app && npm install && npm run build
 ```
 
 The backend is plain Node.js (`app/server`), the UI is React + Vite (`app/web`). Service configs are templates in `rootfs/etc/mailflow`, rendered by `rootfs/usr/local/bin/mailflow-entrypoint` at container start.
+
+## Locked out?
+
+Once an admin exists, the setup code from the first start stops working. If SSO breaks and no admin can sign in, run
+`docker exec mailflow mailflow-recover` for a fresh setup code that works for one hour.

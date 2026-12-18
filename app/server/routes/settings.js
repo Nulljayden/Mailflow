@@ -3,6 +3,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import { db, now } from '../db.js';
 import { config } from '../config.js';
+import { log } from '../log.js';
 import {
   userSettings, saveUserSettings, sendAsAddresses, publicUser, createAppPassword, directoryEntries,
   DEFAULT_SETTINGS, validEmail, listUsers,
@@ -77,10 +78,12 @@ router.get('/app-passwords', (req, res) => {
 });
 router.post('/app-passwords', (req, res) => {
   const password = createAppPassword(req.user.id, req.body.name);
+  log.info('app password created', { user: req.user.email, name: String(req.body.name || '').slice(0, 80), ip: req.ip });
   res.json({ password, username: req.user.email });
 });
 router.delete('/app-passwords/:id', (req, res) => {
   db.prepare('DELETE FROM app_passwords WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+  log.info('app password deleted', { user: req.user.email, id: req.params.id, ip: req.ip });
   res.json({ ok: true });
 });
 

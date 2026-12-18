@@ -194,6 +194,7 @@ async function main() {
   every(30000, mail.wakeSnoozed, 'snooze');
   const push = await import('./push.js');
   every(15000, push.checkNewMail, 'new-mail notifications');
+  every(15 * 60e3, auth.checkSsoAccounts, 'sso account check');
   every(3600e3, () => { auth.sweepSessions(); compose.sweepUploads(); db.prepare('DELETE FROM snippets WHERE rowid IN (SELECT rowid FROM snippets ORDER BY rowid LIMIT MAX(0, (SELECT COUNT(*) FROM snippets) - 200000))').run(); }, 'cleanup');
   if (config.ddns.provider !== 'none' || config.tlsMode === 'acme') every(config.ddns.interval * 1000, dns.runDdns, 'ddns');
   else setTimeout(() => dns.runDdns().catch(() => {}), 5000);
