@@ -269,7 +269,7 @@ export function sanitizeEmailHtml(html, { mailbox, uid, attachments, loadImages 
     allowedAttributes: false, // keep presentational attributes; scripts/handlers are still removed below
     disallowedTagsMode: 'discard',
     allowVulnerableTags: true, // <style> is allowed; the iframe has no script permission
-    allowedSchemes: ['http', 'https', 'mailto', 'tel', 'cid', 'data'],
+    allowedSchemes: ['http', 'https', 'mailto', 'tel', 'cid'], // no data:/javascript: links; data: only for images below
     allowedSchemesByTag: { img: ['http', 'https', 'cid', 'data'] },
     exclusiveFilter: (frame) => ['script', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'textarea', 'select', 'meta', 'link', 'base'].includes(frame.tag),
     transformTags: {

@@ -196,7 +196,7 @@ export function checkAppPassword(token) {
   const clean = String(token || '').trim().toLowerCase().replace(/[-\s]/g, '');
   if (clean.length < 16) return null;
   const row = db.prepare(`SELECT ap.id, u.email FROM app_passwords ap JOIN users u ON u.id = ap.user_id
-                          WHERE ap.hash = ? AND u.enabled = 1`).get(hashToken(clean));
+                          WHERE ap.hash = ? AND u.enabled = 1 AND u.sso_suspended = 0`).get(hashToken(clean));
   if (!row) return null;
   db.prepare('UPDATE app_passwords SET last_used = ? WHERE id = ?').run(now(), row.id);
   return row.email;
@@ -221,7 +221,19 @@ export function provisionFromClaims(claims) {
   const noAdminConfigured = !config.oidc.adminGroup && !config.adminUsers.length;
 
   return tx(() => {
-    let u = db.prepare('SELECT * FROM users WHERE oidc_sub = ?').get(String(claims.sub)) || getUserByEmail(email);
+    // Match by the SSO account's unique ID only. A mailbox with the same name is used only if it was
+    // created by an admin / LDAP and has never been claimed by an SSO account; one that belongs to a
+    // different SSO account is never taken over just because the username matches.
+    let u = db.prepare('SELECT * FROM users WHERE oidc_sub = ?').get(String(claims.sub));
+    if (!u) {
+      const byName = getUserByEmail(email);
+      if (byName?.oidc_sub) {
+        log.warn('sso login refused: mailbox belongs to another SSO account', { email, sub: String(claims.sub) });
+        const e = new Error(`The mailbox ${email} belongs to a different account. Ask an administrator.`); e.status = 409; throw e;
+      }
+      if (byName) log.warn('linking pre-created mailbox to SSO account', { email, sub: String(claims.sub) });
+      u = byName;
+    }
     if (!u) {
       if (!validLocal(email.split('@')[0])) {
         const e = new Error(`Your username "${username}" can't be used as an email address.`); e.status = 400; throw e;
@@ -232,11 +244,11 @@ export function provisionFromClaims(claims) {
       log.info('provisioned new mailbox', { email });
     } else {
       if (!u.enabled) { const e = new Error('Your mailbox has been disabled by an administrator.'); e.status = 403; throw e; }
-      db.prepare('UPDATE users SET oidc_sub = ?, display_name = ? WHERE id = ?').run(String(claims.sub), name, u.id);
+      db.prepare('UPDATE users SET oidc_sub = COALESCE(oidc_sub, ?), display_name = ? WHERE id = ?').run(String(claims.sub), name, u.id);
       if (!noAdminConfigured) db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(wantsAdmin ? 1 : 0, u.id);
       regenerateMaps();
     }
-    db.prepare('UPDATE users SET last_login = ? WHERE id = ?').run(now(), u.id);
+    db.prepare('UPDATE users SET last_login = ?, sso_suspended = 0 WHERE id = ?').run(now(), u.id);
     return getUser(u.id);
   });
 }

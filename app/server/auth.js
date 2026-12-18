@@ -8,7 +8,7 @@ import { log } from './log.js';
 
 const SESSION_COOKIE = 'mf_session';
 const LOGIN_COOKIE = 'mf_login';
-const SESSION_DAYS = 30;
+const SESSION_DAYS = 7; // shorter sessions = a disabled account loses webmail access sooner
 let oidcClient = null;
 let oidcError = null;
 
@@ -56,7 +56,7 @@ export async function loginRedirect(req, res) {
     const back = typeof req.query.next === 'string' && req.query.next.startsWith('/') && !req.query.next.startsWith('//') ? req.query.next : '/';
     res.cookie(LOGIN_COOKIE, packCookie({ state, nonce, verifier, back, t: now() }), cookieOpts(10 * 60 * 1000));
     res.redirect(c.authorizationUrl({
-      scope: config.oidc.scopes, state, nonce,
+      scope: scopesFor(c), state, nonce,
       code_challenge: generators.codeChallenge(verifier), code_challenge_method: 'S256',
     }));
   } catch (e) {
@@ -81,6 +81,8 @@ export async function loginCallback(req, res) {
       if (info.sub === claims.sub) claims = { ...claims, ...info };
     } catch { /* userinfo is optional */ }
     const user = provisionFromClaims(claims);
+    // Keep the refresh token so we can notice when this account is disabled in the identity provider.
+    if (tokens.refresh_token) db.prepare('UPDATE users SET oidc_refresh = ?, oidc_checked = ? WHERE id = ?').run(tokens.refresh_token, now(), user.id);
     const sid = crypto.randomBytes(32).toString('base64url');
     db.prepare('INSERT INTO sessions (id, user_id, id_token, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
       .run(sid, user.id, tokens.id_token || null, now(), now() + SESSION_DAYS * 86400e3);
@@ -120,31 +122,46 @@ export function sessionUser(req) {
 
 export function resetOidcClient() { oidcClient = null; }
 
-/** Express middleware: attaches req.user or answers 401. */
-export function requireUser(req, res, next) {
-  const sid = req.cookies[SESSION_COOKIE];
-  const row = sid && db.prepare('SELECT user_id, expires_at FROM sessions WHERE id = ?').get(sid);
-  const user = row && row.expires_at > now() && getUser(row.user_id);
-  if (!user || !user.enabled) return res.status(401).json({ error: 'Not signed in', login: '/auth/login' });
-  // Basic CSRF defence on top of SameSite cookies: state-changing requests must come from our own JS.
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.get('x-mailflow') !== '1') {
-    return res.status(403).json({ error: 'Missing request header' });
+// Ask for offline_access when the provider supports it, so we get a refresh token (Authentik: add the
+// "offline_access" scope mapping to the Mailflow provider).
+function scopesFor(c) {
+  const scopes = String(config.oidc.scopes).split(/\s+/).filter(Boolean);
+  const supported = c.issuer.metadata.scopes_supported || [];
+  if (!scopes.includes('offline_access') && supported.includes('offline_access')) scopes.push('offline_access');
+  return scopes.join(' ');
+}
+
+/**
+ * Opt-in (OIDC_CHECK_ACCOUNTS=true): disabling someone in Authentik should also stop their mail apps.
+ * Every run uses each user's refresh token once. If the provider answers invalid_grant (account disabled,
+ * deleted, or its tokens revoked) the account is *paused*: app passwords stop working and webmail sessions
+ * end, but mail keeps being delivered. Signing in to webmail through SSO again un-pauses it.
+ * Safety valve: if most accounts are rejected in one run (provider problem / config change), nothing happens.
+ */
+export async function checkSsoAccounts() {
+  if (!config.oidc.checkAccounts) return;
+  const users = db.prepare('SELECT id, email, oidc_refresh FROM users WHERE enabled = 1 AND sso_suspended = 0 AND oidc_refresh IS NOT NULL').all();
+  if (!users.length) return;
+  const c = await client();
+  const rejected = [];
+  let ok = 0;
+  for (const u of users) {
+    try {
+      const t = await c.refresh(u.oidc_refresh);
+      db.prepare('UPDATE users SET oidc_refresh = ?, oidc_checked = ? WHERE id = ?').run(t.refresh_token || u.oidc_refresh, now(), u.id);
+      ok++;
+    } catch (e) {
+      if (e.error === 'invalid_grant') rejected.push(u);
+      else log.debug('sso account check skipped', { email: u.email, err: e.message });
+    }
   }
-  req.user = user;
-  next();
-}
-
-export function requireAdmin(req, res, next) {
-  if (!req.user?.is_admin) return res.status(403).json({ error: 'Administrators only' });
-  next();
-}
-
-export function sweepSessions() { db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now()); }
-
-export function errorPage(title, detail, retry = false) {
-  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${esc(title)}</title>
-<style>body{font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:90vh;background:#f4f6fb;color:#1f2937}
-div{background:#fff;padding:32px 40px;border-radius:14px;box-shadow:0 8px 30px #0001;max-width:520px}a{color:#2563eb}</style>
-<div><h2>${esc(title)}</h2><p>${esc(detail)}</p>${retry ? '<p><a href="/auth/login">Try again</a></p>' : ''}</div>`;
+  if (rejected.length && rejected.length > Math.max(2, ok)) {
+    log.error('sso account check: most refresh tokens were rejected at once - not pausing anyone (provider problem or config change?)', { rejected: rejected.length, ok });
+    return;
+  }
+  for (const u of rejected) {
+    db.prepare('UPDATE users SET sso_suspended = 1, oidc_refresh = NULL WHERE id = ?').run(u.id);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+    log.warn('mail apps paused: the identity provider no longer accepts this account (sign in to webmail to resume)', { email: u.email });
+  }
 }

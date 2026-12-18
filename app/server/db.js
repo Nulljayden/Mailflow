@@ -107,6 +107,9 @@ const migrations = [
      failures INTEGER NOT NULL DEFAULT 0
    );
    CREATE INDEX push_subscriptions_user ON push_subscriptions(user_id);`,
+  `ALTER TABLE users ADD COLUMN oidc_refresh TEXT;
+   ALTER TABLE users ADD COLUMN oidc_checked INTEGER;
+   ALTER TABLE users ADD COLUMN sso_suspended INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 db.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');

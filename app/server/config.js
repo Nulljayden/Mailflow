@@ -87,6 +87,8 @@ export const config = {
     scopes: env.OIDC_SCOPES || 'openid profile email groups',
     adminGroup: env.OIDC_ADMIN_GROUP || '',
     allowedGroup: env.OIDC_ALLOWED_GROUP || '',
+    // Opt-in: pause app passwords when the identity provider rejects the account's refresh token.
+    checkAccounts: env.OIDC_CHECK_ACCOUNTS === 'true',
     groupsClaim: env.OIDC_GROUPS_CLAIM || 'groups',
     usernameClaim: env.OIDC_USERNAME_CLAIM || 'preferred_username',
   },
@@ -165,5 +167,6 @@ export function validateConfig() {
   if (config.webMode === 'tunnel' && !env.WEB_URL) problems.push('Cloudflare Tunnel mode needs the webmail address (WEB_URL)');
   if (config.webMode === 'tunnel' && config.tlsMode === 'acme' && config.acmeChallenge === 'http') problems.push('With a Cloudflare Tunnel, Let\'s Encrypt should use the Cloudflare DNS challenge (port 80 usually isn\'t forwarded)');
   if (config.ddns.provider === 'cloudflare' && !config.cloudflare.token) problems.push('DDNS_PROVIDER=cloudflare needs CLOUDFLARE_API_TOKEN');
+  if (config.oidc.issuer && !config.oidc.allowedGroup) problems.push('OIDC_ALLOWED_GROUP is not set - everyone in your identity provider can create a mailbox and send mail as your domain');
   return problems;
 }

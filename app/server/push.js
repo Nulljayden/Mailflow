@@ -21,11 +21,24 @@ function configure() {
   webpush.setVapidDetails(`mailto:postmaster@${config.primaryDomain || 'localhost'}`, k.publicKey, k.privateKey);
 }
 
+// Browsers only hand out endpoints on their vendor's push service. Accepting anything else would let a
+// user make the server send requests to arbitrary hosts (including ones on your LAN).
+const PUSH_HOSTS = ['fcm.googleapis.com', 'android.googleapis.com', 'updates.push.services.mozilla.com', 'push.services.mozilla.com',
+  'web.push.apple.com', 'push.apple.com', 'notify.windows.com', 'push.microsoft.com'];
+export function knownPushService(endpoint) {
+  try {
+    const u = new URL(endpoint);
+    if (u.protocol !== 'https:' || u.port) return false;
+    const h = u.hostname.toLowerCase();
+    return PUSH_HOSTS.some((d) => h === d || h.endsWith(`.${d}`));
+  } catch { return false; }
+}
+
 export function saveSubscription(userId, sub, device) {
   const endpoint = String(sub?.endpoint || '');
   const p256dh = String(sub?.keys?.p256dh || '');
   const auth = String(sub?.keys?.auth || '');
-  if (!/^https:\/\//.test(endpoint) || !p256dh || !auth) throw Object.assign(new Error('Invalid push subscription'), { status: 400 });
+  if (!/^https:\/\//.test(endpoint) || !p256dh || !auth || !knownPushService(endpoint)) throw Object.assign(new Error('Invalid push subscription'), { status: 400 });
   db.prepare(`INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, device, created_at) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, device = excluded.device, failures = 0`)
     .run(userId, endpoint, p256dh, auth, String(device || '').slice(0, 120), now());
