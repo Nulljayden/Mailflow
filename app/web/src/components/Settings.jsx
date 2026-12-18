@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Settings as Gear, PenLine, Plane, Forward, Filter, Smartphone, Plus, Trash2, Copy, Apple, KeyRound, Save } from 'lucide-react';
+import { Settings as Gear, PenLine, Plane, Forward, Filter, Smartphone, Plus, Trash2, Copy, Apple, KeyRound, Save, Bell, BellOff, Send } from 'lucide-react';
 import { api } from '../api.js';
 import { useApp, Switch, Dialog, Copyable, Spinner } from './ui.jsx';
 import { EditorToolbar } from './Composer.jsx';
+import * as push from '../push.js';
 
 const TABS = [
   ['general', 'General', Gear], ['signature', 'Signature', PenLine], ['vacation', 'Out of office', Plane],
@@ -71,14 +72,80 @@ function General() {
       <Row title="Undo send" desc="How long you have to change your mind after clicking Send.">{sel('undoSendSeconds', [[0, 'Off'], [5, '5 seconds'], [10, '10 seconds'], [20, '20 seconds'], [30, '30 seconds']])}</Row>
       <Row title="External images" desc="Images in emails can tell senders when you opened them.">{sel('remoteImages', [['ask', 'Ask before showing'], ['contacts', 'Show from my contacts'], ['always', 'Always show']])}</Row>
       <Row title="Keyboard shortcuts" desc="Press ? anywhere to see them."><Switch checked={settings.shortcuts} onChange={set('shortcuts')} /></Row>
-      <Row title="Desktop notifications" desc="Get a notification when new mail arrives while this tab is in the background.">
-        <Switch checked={settings.desktopNotifications} onChange={async (v) => {
-          if (v && 'Notification' in window && Notification.permission !== 'granted') { const p = await Notification.requestPermission(); if (p !== 'granted') return; }
-          set('desktopNotifications')(v);
-        }} />
-      </Row>
     </div>
+    <Notifications />
   </>;
+}
+
+async function sha16(text) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+function Notifications() {
+  const { settings, toast, confirm } = useApp();
+  const save = useSave();
+  const [state, setState] = useState('loading'); // loading | on | off | denied | unsupported | insecure | homescreen
+  const [devices, setDevices] = useState([]);
+  const [mine, setMine] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const refresh = async () => {
+    const sub = await push.currentSubscription();
+    setMine(sub ? await sha16(sub.endpoint) : null);
+    if (!window.isSecureContext) setState('insecure');
+    else if (push.needsHomeScreen()) setState('homescreen');
+    else if (!push.pushSupported()) setState('unsupported');
+    else if (push.permission() === 'denied') setState('denied');
+    else setState(sub && push.permission() === 'granted' ? 'on' : 'off');
+    api.get('/api/push/devices').then((r) => setDevices(r.items)).catch(() => {});
+  };
+  useEffect(() => { refresh(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const announce = (on) => window.dispatchEvent(new CustomEvent('mailflow:push', { detail: on }));
+  const turnOn = async () => {
+    setBusy(true);
+    try { await push.enablePush(); localStorage.removeItem('mf.push'); announce(true); toast('Notifications are on for this device'); }
+    catch (e) { toast(e.message === 'denied' ? `Blocked by the browser. ${push.unblockHelp()}` : e.message === 'dismissed' ? 'No permission given' : `Couldn't turn on notifications: ${e.message}`, { kind: 'error', timeout: 9000 }); }
+    setBusy(false); refresh();
+  };
+  const turnOff = async () => { setBusy(true); await push.disablePush(); localStorage.setItem('mf.push', 'off'); announce(false); toast('Notifications are off for this device'); setBusy(false); refresh(); };
+  const test = async () => { try { await push.testPush(); toast('Test sent - it should pop up in a few seconds'); } catch (e) { toast(e.message, { kind: 'error' }); } };
+  const remove = async (d) => {
+    if (!await confirm(`Stop notifications on "${d.device || 'this device'}"?`, { confirmText: 'Stop' })) return;
+    await api.post('/api/push/unsubscribe', { id: d.id });
+    if (d.endpointHash === mine) await push.disablePush();
+    refresh();
+  };
+  const status = {
+    loading: 'Checking…',
+    on: 'On for this device. New mail pops up even when Mail is closed.',
+    off: 'Off for this device.',
+    denied: `Blocked in this browser. ${push.unblockHelp()}`,
+    unsupported: 'This browser can\'t show notifications for websites.',
+    insecure: 'Notifications need the secure https:// address of this server.',
+    homescreen: 'On iPhone and iPad: tap Share → Add to Home Screen, then open Mail from your Home Screen and come back here.',
+  }[state];
+  return (
+    <div className="card">
+      <h3 className="row" style={{ gap: 8 }}><Bell size={18} /> New mail notifications</h3>
+      <Row title="This device" desc={status}>
+        {state === 'on' && <div className="row"><button className="btn sm" onClick={test}><Send size={14} /> Send test</button><button className="btn sm" onClick={turnOff} disabled={busy}><BellOff size={14} /> Turn off</button></div>}
+        {state === 'off' && <button className="btn primary sm" onClick={turnOn} disabled={busy}><Bell size={14} /> Turn on</button>}
+      </Row>
+      <Row title="Show sender and subject" desc="Turn off to only see “New mail” on your lock screen.">
+        <Switch checked={settings.notifyPreview !== false} onChange={(v) => save({ notifyPreview: v })} />
+      </Row>
+      {devices.length > 0 && <div style={{ paddingTop: 8 }}>
+        <div className="muted small" style={{ marginBottom: 6 }}>Devices getting notifications</div>
+        <table className="tbl"><tbody>{devices.map((d) => (
+          <tr key={d.id}>
+            <td>{d.device || 'Unknown device'} {d.endpointHash === mine && <span className="badge blue">this device</span>}</td>
+            <td className="muted">since {new Date(d.createdAt).toLocaleDateString()}</td>
+            <td style={{ textAlign: 'right' }}><button className="icon-btn sm" title="Stop notifications on this device" onClick={() => remove(d)}><Trash2 size={15} /></button></td>
+          </tr>
+        ))}</tbody></table>
+      </div>}
+    </div>
+  );
 }
 
 function Signature() {

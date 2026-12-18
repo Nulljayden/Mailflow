@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS = {
   conversationView: true,
   shortcuts: true,
   desktopNotifications: false,
+  notifyPreview: true, // show sender + subject in push notifications (off = just "New mail")
   defaultFrom: '',
   replyAll: false,
   vacation: { enabled: false, subject: 'Out of office', body: '', start: '', end: '', days: 1 },

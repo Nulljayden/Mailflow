@@ -28,7 +28,7 @@ All state lives in one volume (`/data`), so backups mean copying one folder.
 - Reply, reply all, forward (with attachments), edit as new, show original, download `.eml`, print
 - Privacy: remote images blocked until you allow them, email HTML rendered in a locked-down sandbox
 - Sender verification badges: *Internal* for colleagues, *Verified sender* / *Unverified sender* from SPF/DKIM/DMARC, spam warnings, one-click unsubscribe
-- Settings: display name, signature, dark mode, density, reading pane, out-of-office auto-reply with dates, forwarding, **server-side filters** (these also run for mail read on your phone), send-as aliases, desktop notifications
+- Settings: display name, signature, dark mode, density, reading pane, out-of-office auto-reply with dates, forwarding, **server-side filters** (these also run for mail read on your phone), send-as aliases, **new-mail notifications on phones and computers even when Mail is closed**
 - Contacts: personal address book with vCard/CSV import and export, plus a company directory
 - Works on phones (responsive layout)
 
@@ -193,6 +193,20 @@ If your ISP also blocks **inbound** port 25, you need a small VPS or a mail-forw
 
 ---
 
+## New mail notifications
+
+After signing in, Mail asks once: **Get notified about new mail?** Click **Turn on notifications** and allow it when the browser asks. From then on that device gets a pop-up for each new message (sender and subject), even when the Mail tab is closed. Clicking it opens the message. Each person turns it on per device; everything is also in **Settings → General → New mail notifications** (turn off, send a test, hide the subject on lock screens, remove old devices).
+
+Requirements:
+- Open Mail on its real **https://** address with a valid certificate (Let's Encrypt, Cloudflare Tunnel or your reverse proxy). Browsers don't allow notifications on plain `http://` or an IP address.
+- **iPhone / iPad (iOS 16.4+):** open Mail in Safari, tap **Share → Add to Home Screen**, then open it from the Home Screen icon and turn notifications on there. Mail shows these steps itself.
+- **Android, Windows, Mac, Linux:** works in Chrome, Edge, Firefox and Safari. The browser needs to be running in the background (it normally is).
+- The container needs normal outbound HTTPS to the browser makers' push services (Google, Mozilla, Apple, Microsoft). Messages are end-to-end encrypted: those services only see an encrypted blob.
+
+Mail checks for new messages every 15 seconds, so a notification shows up within about that long.
+
+---
+
 ## Mail apps (phones, Outlook, Thunderbird)
 
 Users go to **Settings → Mail apps & devices**:
@@ -242,6 +256,7 @@ Pick **My own reverse proxy** in the wizard (or `WEB_MODE=proxy` + `WEB_URL`). W
 | Outgoing mail sits in the queue | Admin → Mail queue shows the reason. "Connection timed out" on port 25 means your ISP blocks it: configure a relay. |
 | Mail goes to Gmail/Outlook spam | Admin → Deliverability. Use a relay on residential IPs; check DNS is all green; send to mail-tester.com for a score. |
 | Spam filter sees every sender as `172.x.x.x` | Your Docker setup hides client IPs (userland proxy). Use host networking (`network_mode: host`) or disable `userland-proxy` in Docker's `daemon.json`. |
+| No notifications | Settings → General → New mail notifications → **Send a test**. "Blocked" means it was denied in the browser: the page explains how to unblock it. It must be the https address with a valid certificate. iPhone: only from the Home Screen icon. |
 | Phone says password wrong | Use the full email address as username and an app password (not your SSO password). |
 
 ---

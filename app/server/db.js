@@ -95,6 +95,18 @@ const migrations = [
    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
   `ALTER TABLE users ADD COLUMN disabled_reason TEXT;`,
   `ALTER TABLE outbox ADD COLUMN sent_copy BLOB;`,
+  `CREATE TABLE push_subscriptions (
+     id INTEGER PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     endpoint TEXT NOT NULL UNIQUE,
+     p256dh TEXT NOT NULL,
+     auth TEXT NOT NULL,
+     device TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     last_success INTEGER,
+     failures INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE INDEX push_subscriptions_user ON push_subscriptions(user_id);`,
 ];
 
 db.exec('CREATE TABLE IF NOT EXISTS schema_version (v INTEGER NOT NULL)');

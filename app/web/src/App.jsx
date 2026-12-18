@@ -9,6 +9,8 @@ import Settings from './components/Settings.jsx';
 import Contacts from './components/Contacts.jsx';
 import Admin from './components/Admin.jsx';
 import SetupWizard from './components/SetupWizard.jsx';
+import { BellRing, Share } from 'lucide-react';
+import * as push from './push.js';
 
 // ---------- hash routing: #/mail/INBOX?q=...&open=INBOX&uid=12 ----------
 export function parseRoute() {
@@ -65,6 +67,47 @@ function Login({ error }) {
   );
 }
 
+// Asks once (politely) to turn on new-mail notifications for this device.
+function NotifyPrompt({ onDone, toast }) {
+  const [busy, setBusy] = useState(false);
+  const later = () => { localStorage.setItem('mf.notifyPrompt', String(Date.now())); onDone(); };
+  if (push.needsHomeScreen()) {
+    return (
+      <div className="notify-card" role="dialog" aria-label="Notifications">
+        <BellRing size={22} className="nc-icon" />
+        <div className="grow">
+          <div className="nc-title">Get notified about new mail</div>
+          <div className="nc-text">On iPhone and iPad: tap <Share size={14} style={{ verticalAlign: -2 }} /> <b>Share</b> → <b>Add to Home Screen</b>, then open Mail from your Home Screen and turn notifications on.</div>
+          <div className="nc-actions"><button className="btn sm" onClick={later}>Got it</button></div>
+        </div>
+      </div>
+    );
+  }
+  const turnOn = async () => {
+    setBusy(true);
+    try { await push.enablePush(); toast('Notifications are on for this device'); onDone(); }
+    catch (e) {
+      if (e.message === 'denied') { toast(`Notifications are blocked. ${push.unblockHelp()}`, { kind: 'error', timeout: 12000 }); onDone(); }
+      else if (e.message === 'dismissed') later();
+      else { toast(`Couldn't turn on notifications: ${e.message}`, { kind: 'error' }); later(); }
+    }
+    setBusy(false);
+  };
+  return (
+    <div className="notify-card" role="dialog" aria-label="Notifications">
+      <BellRing size={22} className="nc-icon" />
+      <div className="grow">
+        <div className="nc-title">Get notified about new mail?</div>
+        <div className="nc-text">See new messages as they arrive, even when Mail is closed. Your browser will ask for permission.</div>
+        <div className="nc-actions">
+          <button className="btn primary sm" onClick={turnOn} disabled={busy}>Turn on notifications</button>
+          <button className="btn ghost sm" onClick={later}>Not now</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const SHORTCUTS = [
   ['c', 'Compose'], ['/', 'Search'], ['j / k', 'Next / previous message'], ['Enter / o', 'Open message'], ['u', 'Back to list'],
   ['r', 'Reply'], ['a', 'Reply all'], ['f', 'Forward'], ['e', 'Archive'], ['#', 'Delete'], ['!', 'Report spam'],
@@ -95,6 +138,8 @@ function MailApp({ setupFinished, setupView }) {
   const [showHelp, setShowHelp] = useState(false);
   const searchRef = useRef(null);
   const lastUidNext = useRef(null);
+  const [pushOn, setPushOn] = useState(false);
+  const [askNotify, setAskNotify] = useState(false);
 
   const toast = useCallback((text, opts = {}) => {
     const id = Math.random().toString(36).slice(2);
@@ -145,6 +190,39 @@ function MailApp({ setupFinished, setupView }) {
   const inbox = boxes?.mailboxes.find((m) => m.path === 'INBOX');
   useEffect(() => { document.title = inbox?.unread ? `(${inbox.unread}) Mail` : 'Mail'; }, [inbox?.unread]);
 
+  // Push notifications: register the service worker, keep this device subscribed, and ask once.
+  useEffect(() => {
+    if (authState !== 'in' || !push.pushSupported()) return;
+    let cancelled = false;
+    (async () => {
+      await push.registerServiceWorker();
+      let sub = await push.currentSubscription();
+      const optedOut = localStorage.getItem('mf.push') === 'off';
+      if (push.permission() === 'granted' && !optedOut) {
+        try { sub = await push.subscribe(); } catch { /* push service unreachable */ }
+      }
+      if (cancelled) return;
+      setPushOn(!!sub && push.permission() === 'granted');
+      const snoozed = Date.now() - Number(localStorage.getItem('mf.notifyPrompt') || 0) < 14 * 86400e3;
+      setAskNotify(push.permission() === 'default' && !optedOut && !snoozed);
+    })();
+    return () => { cancelled = true; };
+  }, [authState]);
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return undefined;
+    const h = (e) => {
+      if (e.data?.type === 'mailflow:newmail') { refreshBoxes(); window.dispatchEvent(new CustomEvent('mailflow:newmail')); }
+      if (e.data?.type === 'mailflow:open') { const u = new URL(e.data.url); if (u.origin === window.location.origin) window.location.hash = u.hash; }
+    };
+    navigator.serviceWorker.addEventListener('message', h);
+    return () => navigator.serviceWorker.removeEventListener('message', h);
+  }, [refreshBoxes]);
+  useEffect(() => {
+    const h = (e) => setPushOn(!!e.detail);
+    window.addEventListener('mailflow:push', h);
+    return () => window.removeEventListener('mailflow:push', h);
+  }, []);
+
   // Poll for new mail
   useEffect(() => {
     if (authState !== 'in') return undefined;
@@ -154,7 +232,8 @@ function MailApp({ setupFinished, setupView }) {
         if (lastUidNext.current !== null && r.inbox.uidNext > lastUidNext.current) {
           refreshBoxes();
           window.dispatchEvent(new CustomEvent('mailflow:newmail'));
-          if (settings?.desktopNotifications && document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+          // Fallback for browsers without push: notify from the open tab.
+          if (!pushOn && settings?.desktopNotifications && document.hidden && 'Notification' in window && Notification.permission === 'granted') {
             new Notification('New mail', { body: `You have ${r.inbox.unread} unread message${r.inbox.unread === 1 ? '' : 's'}`, icon: '/favicon.svg' });
           }
         }
@@ -164,7 +243,7 @@ function MailApp({ setupFinished, setupView }) {
     tick();
     const t = setInterval(tick, 30000);
     return () => clearInterval(t);
-  }, [authState, refreshBoxes, settings?.desktopNotifications]);
+  }, [authState, refreshBoxes, settings?.desktopNotifications, pushOn]);
 
   const saveSettings = useCallback(async (patch) => {
     const r = await api.put('/api/settings', patch);
@@ -211,6 +290,7 @@ function MailApp({ setupFinished, setupView }) {
   }, [settings?.shortcuts, navigate, openCompose]);
 
   const logout = async () => {
+    await push.disablePush().catch(() => {}); // a signed-out device must stop showing this person's mail
     try { const r = await api.post('/auth/logout'); window.location.href = r.redirect || '/'; } catch { window.location.href = '/'; }
   };
 
@@ -281,6 +361,7 @@ function MailApp({ setupFinished, setupView }) {
             <Composer key={c.id} init={c.init} min={c.min} onMin={(m) => setComposerMin(c.id, m)} onClose={() => closeCompose(c.id)} />
           ))}
         </div>
+        {askNotify && <NotifyPrompt toast={toast} onDone={() => { setAskNotify(false); push.currentSubscription().then((sb) => setPushOn(!!sb)); }} />}
         <Toasts toasts={toasts} dismiss={dismissToast} />
         {dialog}
         {showHelp && (

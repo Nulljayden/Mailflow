@@ -142,7 +142,11 @@ async function main() {
   });
   app.use('/api', api);
 
-  app.use(express.static(webRoot, { index: false, maxAge: '1h', setHeaders: (res, p) => { if (/\/assets\//.test(p)) res.set('Cache-Control', 'public, max-age=31536000, immutable'); } }));
+  app.use(express.static(webRoot, { index: false, maxAge: '1h', setHeaders: (res, p) => {
+    if (/\/assets\//.test(p)) res.set('Cache-Control', 'public, max-age=31536000, immutable');
+    else if (/(sw\.js|manifest\.webmanifest)$/.test(p)) res.set('Cache-Control', 'no-cache');
+    if (p.endsWith('.webmanifest')) res.type('application/manifest+json');
+  } }));
   app.get('*', (req, res) => {
     const index = path.join(webRoot, 'index.html');
     if (!fs.existsSync(index)) return res.status(500).send('Web UI has not been built');
@@ -188,6 +192,8 @@ async function main() {
   };
   every(2000, compose.processOutbox, 'outbox');
   every(30000, mail.wakeSnoozed, 'snooze');
+  const push = await import('./push.js');
+  every(15000, push.checkNewMail, 'new-mail notifications');
   every(3600e3, () => { auth.sweepSessions(); compose.sweepUploads(); db.prepare('DELETE FROM snippets WHERE rowid IN (SELECT rowid FROM snippets ORDER BY rowid LIMIT MAX(0, (SELECT COUNT(*) FROM snippets) - 200000))').run(); }, 'cleanup');
   if (config.ddns.provider !== 'none' || config.tlsMode === 'acme') every(config.ddns.interval * 1000, dns.runDdns, 'ddns');
   else setTimeout(() => dns.runDdns().catch(() => {}), 5000);

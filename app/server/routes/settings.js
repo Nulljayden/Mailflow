@@ -10,6 +10,8 @@ import {
 import { installSieve } from '../sieve.js';
 import { oidcStatus } from '../auth.js';
 
+import * as push from '../push.js';
+
 export const router = express.Router();
 
 router.get('/me', (req, res) => {
@@ -203,6 +205,20 @@ router.get('/suggest', (req, res) => {
     if (!out.has(c.email)) out.set(c.email, { email: c.email, name: c.name, kind: 'recent' });
   }
   res.json({ items: [...out.values()].slice(0, 12) });
+});
+
+// ---------- push notifications (per device) ----------
+router.get('/push/key', (req, res) => res.json({ publicKey: push.vapidKeys().publicKey }));
+router.get('/push/devices', (req, res) => res.json({ items: push.listSubscriptions(req.user.id).map(({ endpoint, ...d }) => ({ ...d, endpointHash: crypto.createHash('sha256').update(endpoint).digest('hex').slice(0, 16) })) }));
+router.post('/push/subscribe', (req, res) => { push.saveSubscription(req.user.id, req.body.subscription, req.body.device); res.json({ ok: true }); });
+router.post('/push/unsubscribe', (req, res) => { push.removeSubscription(req.user.id, { endpoint: req.body.endpoint, id: req.body.id }); res.json({ ok: true }); });
+router.post('/push/test', async (req, res, next) => {
+  try {
+    const r = await push.sendToUser(req.user.id, { title: 'Notifications are on', body: `New mail for ${req.user.email} will show up here.`, tag: 'test', url: '/#/settings/general', timestamp: Date.now() }, { endpoint: req.body.endpoint || undefined });
+    if (!r.devices) return res.status(400).json({ error: 'This device is not signed up for notifications' });
+    if (!r.sent) return res.status(502).json({ error: 'The browser\'s push service refused the message. Turn notifications off and on again.' });
+    res.json(r);
+  } catch (e) { next(e); }
 });
 
 export { listUsers };
